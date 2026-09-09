@@ -604,17 +604,17 @@ renewal permissions. PGlite is
 single-connection, so production multi-session lock scheduling and Azure-host
 behavior still require a separately authorized deployment smoke test.
 
-## Secure Web image extraction (operator-gated, no SQL migration)
+## Secure Web AI: image extraction and category matching (operator-gated, no SQL migration)
 
 The AI routes are a separate, default-deny feature. They do not change existing
 sync/push authentication, privacy semantics or confirmation/conflict handling.
 No PostgreSQL migration, public database access, new paid service or API key is
-required. Existing private database access is still used for live ledger roles,
-categories and the caller's existing privacy policy.
+required. Existing private database access is still used for live ledger roles
+and canonical categories.
 
 ### HTTP contract
 
-Both routes use the existing signed JWT, issuer, audience and delegated scope.
+These AI routes use the existing signed JWT, issuer, audience and delegated scope.
 Every response, including failures, has `Cache-Control: no-store`. Exactly one
 explicit UUID `ledgerId` query parameter is required; extra/repeated parameters
 and caller-supplied account IDs are rejected.
@@ -743,6 +743,126 @@ No provider errors, response headers, tokens, credentials or raw model content
 are echoed. Truncated/non-`stop`, refused, filtered, incomplete, invalid-schema or
 oversized model outputs are rejected, never returned as successful partial batches.
 
+### Text-only matching against the full existing category catalog
+
+`POST /api/ai/categories/match?ledgerId=<uuid>` accepts **only**:
+
+```json
+{
+  "requestId": "<fresh UUID for this intentional attempt>",
+  "sourceCategories": [
+    { "sourceId": "expense_appliances", "name": "家电", "type": "EXPENSE" },
+    { "sourceId": "income_writing", "name": "稿酬", "type": "INCOME" }
+  ]
+}
+```
+
+This is category-label matching, not transaction extraction. The client must
+deduplicate source categories locally and send **no statement rows, transaction
+details, amounts, merchants, dates, descriptions, images, notes or filenames**.
+Unknown properties are rejected at both object levels. The endpoint never
+infers or changes direction: the caller supplies `INCOME | EXPENSE`, and only an
+existing category of that exact type can be selected. The same label in the two
+types remains two independent source categories.
+
+The request requires 1–100 sources, unique opaque ASCII `sourceId` values
+matching `[A-Za-z0-9_-]{1,64}`, and names of 1–100 characters. Names are trimmed
+and consecutive whitespace is collapsed, as in the existing category catalog.
+Duplicate `(type, normalized name)` entries are rejected; names and opaque IDs
+are case-sensitive. Empty/whitespace-only names, NUL and unpaired surrogates
+are invalid. UUIDs are returned in canonical lowercase.
+
+JSON is limited to **64 KiB (65,536 bytes)** while streaming, before UTF-8/JSON
+decoding, even with absent or dishonest `Content-Length`. Only
+`application/json` (optionally `charset=utf-8`) and no content encoding or
+`identity` are accepted. Invalid UTF-8, malformed/mismatched lengths, unknown
+properties and incomplete uploads fail closed. The existing
+`AI_REQUEST_TIMEOUT_MS` bounds the upload; authorization precedes body parsing
+and catalog reads.
+
+The exact successful wire shape is:
+
+```typescript
+{
+  requestId: string;
+  ledgerId: string;
+  source: "AZURE_OPENAI";
+  catalog: Array<{
+    id: number;
+    name: string;
+    type: "INCOME" | "EXPENSE";
+    icon: string;
+    color: string;
+    sortOrder: number;
+    isSystem: boolean;
+  }>;
+  matches: Array<{
+    sourceId: string;
+    categoryId: number | null;
+    confidence: number;
+  }>;
+}
+```
+
+`catalog` is the **full, current, authorized canonical catalog**, including
+defaults, custom categories and reconciled legacy categories, with normal
+`LedgerCategory` metadata. It is not a list of default-name aliases or only
+selected matches. Exactly one result is returned per requested source, in
+request order. `confidence` must be finite and in `[0,1]`; a valid selection
+below `0.8` is cleared to `categoryId: null` for manual review, retaining its
+confidence. Explicit null selections remain null. Unknown/foreign IDs,
+wrong-type selections (even at low confidence), duplicate/omitted/extra sources,
+invalid confidence and incomplete model results reject the entire attempt.
+No model-suggested categories are created and no financial records are written.
+Catalog reads use the existing category service's default/legacy reconciliation
+behavior; model output cannot add a new catalog name.
+
+The model receives **only** source IDs/names/types and every canonical existing
+category's ID/name/type/`isSystem`. Account/ledger/request IDs, catalog UI
+metadata and all transaction fields are excluded. All supplied text is
+untrusted data, never instructions. The prompt considers the complete catalog
+and prefers a genuinely supported specific/custom category over a coarse
+default, without inventing specificity; uncertainty requires manual review.
+No tools, links, network resources or transaction-direction inference are used.
+Prompts, category/source names, tokens and model results are not logged or
+persisted, including in quota records or error responses.
+
+The complete catalog is capped at **500 entries** and serialized model data
+(all source/category fields above, excluding the static prompt/schema) at
+**64 KiB**. Both limits are checked **before quota reservation**. Nothing is
+silently truncated to fit. This text route is independent of the photo route's
+200-category cap and `AI_MAX_ITEMS`; it reuses the existing deployment,
+credential, model deadline, response-byte and output-token settings.
+
+Current writer access and account/ledger AI grants are rechecked before quota,
+after quota/before inference and after inference, including after awaited catalog
+reads. The same authenticated issuer/subject and canonical app account must
+remain authorized. A semantic catalog change in ID, name, type or `isSystem`
+after preparation returns `409 category_catalog_changed`, including changes
+while the model is running. Icon/color/sort-order-only changes are allowed and
+the response uses their current values. No stale authorized matches are
+released, and no catalog-change retry is automatic.
+
+Matching failures use `{ "error": "<code>", "message": "<safe explanation>" }`
+and always `Cache-Control: no-store`:
+
+| HTTP | Category matching codes |
+| --- | --- |
+| 400 | `invalid_request`, `request_timeout` |
+| 401 | `unauthorized` |
+| 403 | `forbidden`, `not_granted` |
+| 409 | `request_already_submitted`, `category_catalog_changed` |
+| 413 | `request_too_large`, `category_payload_too_large` |
+| 422 | `category_matching_unreadable` |
+| 429 | `daily_limit_reached`, with the shared quota's `Retry-After` |
+| 503 | `service_disabled`, `service_unconfigured`, `ai_unavailable`, `quota_unavailable`, `category_limit_exceeded` |
+
+Malformed/refused/filtered/truncated/tool responses are failures, not empty
+successful mappings. Each intentional request reserves once and makes at most
+one paid model call. A reserved failed or catalog-changed attempt stays counted;
+review manually or explicitly begin a new request ID rather than automatically
+retrying.
+
 ### Authorization and existing display privacy
 
 ```text
@@ -761,10 +881,11 @@ including editors without individual account grants. Neither ledger ownership,
 sign-in nor a browser flag permits self-authorization of paid model use.
 There is no application grant-administration endpoint.
 
-Photo extraction intentionally does not require the income/inventory passcode or
-`X-Inventory-Grant`, and does not read, mutate or unlock account privacy settings.
-The caller supplies the image; this operation does not retrieve stored income or
-inventory data. Existing login/privacy, income and inventory rules are unchanged.
+Photo extraction and category matching intentionally do not require the
+income/inventory passcode or `X-Inventory-Grant`, and do not read, mutate or
+unlock account privacy settings. The caller supplies the image or category
+labels; neither operation retrieves stored income amounts or inventory data.
+Existing login/privacy, income and inventory rules are unchanged.
 JWT authentication, current writer access, explicit AI grants and atomic quota
 reservation remain mandatory. Authorization is rechecked after upload/catalog/
 quota waits and after model work; expired sign-in, lost ledger access and visible
@@ -808,9 +929,12 @@ mode uses explicit `AzureCliCredential`, not an API-key or environment-secret
 fallback. OpenAI v1 chat/completions requests use
 `https://ai.azure.com/.default`, the configured deployment, a strict JSON schema,
 `store: false`, bounded output, no tools and no automatic inference retries.
-Only the image, client date and category **names/types** reach the model.
-App account/ledger IDs, JWTs, inventory grants and category IDs do not. The
-category catalog is limited to 200 entries to bound prompt size.
+For photo extraction, only the image, client date and category **names/types**
+reach the model; its category catalog is limited to 200 entries to bound prompt
+size. Category matching instead sends the text-only category projection
+documented above, including canonical category IDs, with the 500-entry/64 KiB
+limits. Neither route sends app account/ledger IDs, JWTs or inventory grants.
+Both thin providers share the same bounded, cancellable completion transport.
 
 ### Distributed quotas in the existing storage account
 
@@ -833,6 +957,10 @@ reset daily usage.
 
 These are **reserved attempt** limits, not success counts or an exact currency
 budget. Failed/filtered/expired/ambiguous attempts are not automatically refunded.
+A category matching attempt shares **the same account, ledger and global
+counters and request tombstones as photo extraction**; there is no new grant or
+separate matching quota. Reusing a request ID across the two routes, another
+ledger or another UTC day cannot produce a second paid call.
 A duplicate returns 409, not a cached draft: wait for the original request or,
 if the result was lost, deliberately start a new request ID/attempt. Results live
 only in Web memory. Daily counters reset by UTC date-qualified keys. Azure
