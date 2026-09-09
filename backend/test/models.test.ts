@@ -48,7 +48,10 @@ const stored: StoredTransaction = {
     status: incoming.status,
     aiConfidence: incoming.aiConfidence
   },
-  deletedAt: null
+  deletedAt: null,
+  recordedByUserId: null,
+  recordedByDisplayName: null,
+  recordedByEmail: null
 };
 
 describe("pushRequestSchema", () => {
@@ -64,6 +67,21 @@ describe("pushRequestSchema", () => {
     assert.throws(() => pushRequestSchema.parse({
       transactions: [{ ...incoming, amount: -1 }]
     }));
+  });
+
+  it("accepts read-only recorded-by fields without trusting them as writable payload", () => {
+    const parsed = pushRequestSchema.parse({
+      transactions: [{
+        ...incoming,
+        recordedByUserId: "11111111-1111-4111-8111-111111111111",
+        recordedByDisplayName: "Cloud Name",
+        recordedByEmail: "writer@example.test"
+      }]
+    });
+    assert.deepEqual(parsed.transactions[0], incoming);
+    assert.equal("recordedByUserId" in parsed.transactions[0], false);
+    assert.equal("recordedByDisplayName" in parsed.transactions[0], false);
+    assert.equal("recordedByEmail" in parsed.transactions[0], false);
   });
 });
 
@@ -83,6 +101,18 @@ describe("decideSync", () => {
     assert.equal(
       decideSync(stored, { ...incoming, serverVersion: 7, amount: 99 }),
       "update"
+    );
+  });
+
+  it("ignores read-only recorded-by fields when deciding idempotent retries", () => {
+    assert.equal(
+      decideSync(stored, {
+        ...incoming,
+        recordedByUserId: "11111111-1111-4111-8111-111111111111",
+        recordedByDisplayName: "Forged Name",
+        recordedByEmail: "forged@example.test"
+      }),
+      "idempotent"
     );
   });
 });

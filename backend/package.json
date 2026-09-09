@@ -12,6 +12,7 @@
     "test": "tsx --test test/**/*.test.ts"
   },
   "dependencies": {
+    "@azure/data-tables": "^13.3.0",
     "@azure/functions": "^4.7.2",
     "@azure/identity": "^4.11.1",
     "jose": "^6.1.0",
@@ -19,6 +20,7 @@
     "zod": "^4.1.12"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.5.8",
     "@types/node": "^24.10.0",
     "@types/pg": "^8.15.6",
     "tsx": "^4.20.6",

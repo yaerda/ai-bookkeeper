@@ -1,14 +1,16 @@
 import {
   BrowserCacheLocation,
-  EventType,
-  InteractionRequiredAuthError,
   PublicClientApplication,
-  type AccountInfo,
   type Configuration,
 } from '@azure/msal-browser'
 import { apiConfig, configError } from './config'
+import { createAuthController } from './authController'
+import { AuthStorageError, createBrowserAuthStorage } from './authStorage'
 
-export function createMsalConfiguration(origin: string, clientId = apiConfig.clientId, authority = apiConfig.authority): Configuration {
+export { AuthServiceError } from './authController'
+export type { AuthSnapshot } from './authController'
+
+export function createMsalConfiguration(origin: string, clientId = apiConfig.clientId, authority = apiConfig.authority, rememberDevice = false): Configuration {
   const authorityHost = authority ? new URL(authority).host : ''
   return {
     auth: {
@@ -19,52 +21,34 @@ export function createMsalConfiguration(origin: string, clientId = apiConfig.cli
       postLogoutRedirectUri: origin,
     },
     cache: {
-      cacheLocation: BrowserCacheLocation.SessionStorage,
+      cacheLocation: rememberDevice ? BrowserCacheLocation.LocalStorage : BrowserCacheLocation.SessionStorage,
     },
   }
 }
 
-export const msalInstance = configError
-  ? null
-  : typeof window === 'undefined'
-    ? null
-    : new PublicClientApplication(createMsalConfiguration(window.location.origin))
+export let msalInstance: PublicClientApplication | null = null
 
-export async function initializeAuth() {
-  if (!msalInstance) return
-  await msalInstance.initialize()
-  const result = await msalInstance.handleRedirectPromise()
-  const account = result?.account ?? msalInstance.getAllAccounts()[0]
-  if (account) msalInstance.setActiveAccount(account)
-  msalInstance.addEventCallback((event) => {
-    if (event.eventType === EventType.LOGIN_SUCCESS && event.payload && 'account' in event.payload) {
-      const next = (event.payload as { account?: AccountInfo }).account
-      if (next) msalInstance.setActiveAccount(next)
-    }
-  })
-}
+const browser = typeof window === 'undefined' ? null : window
+const auth = createAuthController({
+  apiScope: apiConfig.apiScope,
+  configurationError: Boolean(configError),
+  createClient: (rememberDevice) => {
+    if (!browser) throw new AuthStorageError()
+    return new PublicClientApplication(createMsalConfiguration(browser.location.origin, apiConfig.clientId, apiConfig.authority, rememberDevice))
+  },
+  storage: browser ? createBrowserAuthStorage(browser) : {
+    readRememberDevice: () => false,
+    saveRememberDevice: () => { throw new AuthStorageError() },
+    assertAvailable: () => { throw new AuthStorageError() },
+    subscribe: () => () => {},
+    broadcastLogout: () => { throw new AuthStorageError() },
+  },
+  onClientChange: (client) => { msalInstance = client as PublicClientApplication | null },
+})
 
-export async function login() {
-  if (!msalInstance) throw new Error(configError || '登录未配置')
-  await msalInstance.loginRedirect({
-    scopes: ['openid', 'profile', 'email', apiConfig.apiScope],
-  })
-}
+export const {
+  initializeAuth, login, reauthenticate, retryAuthentication, getAccessToken, logout,
+  getAuthSnapshot, subscribeAuth, notifyApiUnauthorized,
+} = auth
 
-export async function getAccessToken(account: AccountInfo): Promise<string> {
-  if (!msalInstance) throw new Error('登录未配置')
-  try {
-    const response = await msalInstance.acquireTokenSilent({ account, scopes: [apiConfig.apiScope] })
-    return response.accessToken
-  } catch (error) {
-    if (error instanceof InteractionRequiredAuthError) {
-      await msalInstance.acquireTokenRedirect({ account, scopes: [apiConfig.apiScope] })
-    }
-    throw error
-  }
-}
-
-export async function logout(account: AccountInfo) {
-  if (!msalInstance) return
-  await msalInstance.logoutRedirect({ account })
-}
+import.meta.hot?.dispose(() => auth.dispose())

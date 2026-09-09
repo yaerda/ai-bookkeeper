@@ -4,17 +4,11 @@ import './index.css'
 import App from './App.tsx'
 import { initializeAuth } from './auth'
 
-async function bootstrap() {
-  try {
-    await initializeAuth()
-  } catch (error) {
-    console.error('Entra authentication initialization failed', error)
-  }
-  createRoot(document.getElementById('root')!).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  )
-}
-
-void bootstrap()
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)
+void initializeAuth().catch(() => {
+  console.error('Microsoft sign-in could not initialize. Use the recovery screen to retry.')
+})

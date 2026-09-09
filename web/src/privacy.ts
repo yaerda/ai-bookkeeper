@@ -40,9 +40,11 @@ export function privacyErrorMessage(reason: unknown) {
   if (reason && typeof reason === 'object' && 'status' in reason) {
     switch (reason.status) {
       case 400: return '隐私设置无效，请检查口令和开关后重试'
-      case 401: return '登录已过期，请退出后重新登录'
+      case 401: return '登录需要更新，请选择“继续登录”恢复，无需先退出'
       case 403: return '口令不正确'
       case 409: return '账号隐私设置已在其他设备上更改，请重新验证'
+      case 412: return '请先配置口令并开启“展示收入或月度盘点时验证口令”'
+      case 423: return '隐私展示已到期，请重新验证口令'
       case 429: return '口令连续错误次数过多，请在五分钟后重试'
     }
     if (typeof reason.status === 'number' && reason.status >= 500) return '账号隐私服务暂时不可用，请稍后重试'

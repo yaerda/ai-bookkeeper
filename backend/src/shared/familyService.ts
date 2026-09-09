@@ -16,6 +16,7 @@ interface LedgerRow {
   id: string;
   name: string;
   owner_email: string;
+  owner_display_name: string | null;
   role: "OWNER" | MemberRole;
   mode: LedgerMode;
   is_default: boolean;
@@ -34,6 +35,7 @@ interface InvitationRow {
   ledger_id: string;
   ledger_name: string;
   inviter_email: string;
+  inviter_display_name?: string | null;
   invited_email?: string;
   role: MemberRole;
   created_at?: Date;
@@ -43,6 +45,7 @@ interface MemberRow {
   id: string;
   user_id: string;
   email: string;
+  display_name: string | null;
   role: MemberRole;
 }
 
@@ -91,27 +94,30 @@ export async function listLedgers(
   await ensureDefaultLedger(client, userId);
 
   const ledgers = await client.query<LedgerRow>(
-    `select fl.id, fl.name, owner.normalized_email as owner_email,
+    `select fl.id, fl.name, owner.normalized_email as owner_email, profile.display_name as owner_display_name,
             'OWNER'::text as role, fl.mode, fl.is_default
        from family_ledger fl
        join app_user owner on owner.id = fl.owner_id
+       left join account_profile profile on profile.user_id = fl.owner_id
        where fl.owner_id = $1 and fl.deleted_at is null
       union all
-     select fl.id, fl.name, owner.normalized_email as owner_email,
+     select fl.id, fl.name, owner.normalized_email as owner_email, profile.display_name as owner_display_name,
             lm.role, fl.mode, false as is_default
        from ledger_member lm
        join family_ledger fl on fl.id = lm.ledger_id
        join app_user owner on owner.id = fl.owner_id
+       left join account_profile profile on profile.user_id = fl.owner_id
       where lm.member_id = $1 and fl.deleted_at is null
       order by is_default desc, name, owner_email`,
     [userId]
   );
   const invitations = await client.query<InvitationRow>(
     `select li.id, li.ledger_id, fl.name as ledger_name,
-            owner.normalized_email as inviter_email, li.role
+            owner.normalized_email as inviter_email, profile.display_name as inviter_display_name, li.role
        from ledger_invitation li
        join family_ledger fl on fl.id = li.ledger_id
        join app_user owner on owner.id = fl.owner_id
+       left join account_profile profile on profile.user_id = fl.owner_id
       where li.invited_email = $1 and fl.deleted_at is null
       order by li.created_at`,
     [identity.email]
@@ -122,6 +128,7 @@ export async function listLedgers(
       id: row.id,
       name: row.name,
       ownerEmail: row.owner_email,
+      ...(row.owner_display_name != null ? { ownerDisplayName: row.owner_display_name } : {}),
       role: row.role,
       mode: row.mode,
       isDefault: row.is_default
@@ -131,6 +138,7 @@ export async function listLedgers(
       ledgerId: row.ledger_id,
       ledgerName: row.ledger_name,
       inviterEmail: row.inviter_email,
+      ...(row.inviter_display_name != null ? { inviterDisplayName: row.inviter_display_name } : {}),
       role: row.role
     }))
   };
@@ -166,9 +174,10 @@ export async function listMembers(
   const ledger = await resolveOwnedLedger(client, identity, requestedLedgerId);
   const members = await client.query<MemberRow>(
     `select lm.id, lm.member_id as user_id,
-            member.normalized_email as email, lm.role
+            member.normalized_email as email, profile.display_name, lm.role
        from ledger_member lm
        join app_user member on member.id = lm.member_id
+       left join account_profile profile on profile.user_id = member.id
       where lm.ledger_id = $1
       order by member.normalized_email`,
     [ledger.id]
@@ -192,6 +201,7 @@ export async function listMembers(
       id: row.id,
       userId: row.user_id,
       email: row.email,
+      ...(row.display_name !== null ? { displayName: row.display_name } : {}),
       role: row.role
     })),
     invitations: invitations.rows.map((row) => ({

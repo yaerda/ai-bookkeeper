@@ -24,4 +24,14 @@ describe('authentication configuration', () => {
     })
     expect(config.baseUrl).toBe('https://aibookkeeper-sync-prod-yaerda.azurewebsites.net/api')
   })
+
+  it('uses local storage only for an explicit trusted-device choice without changing the authority or redirects', () => {
+    const authority = 'https://aibookkeeper.ciamlogin.com/aibookkeeper.onmicrosoft.com/'
+    const session = createMsalConfiguration('https://bookkeeper.example', 'client-id', authority, false)
+    const trusted = createMsalConfiguration('https://bookkeeper.example', 'client-id', authority, true)
+    expect(trusted.auth).toEqual(session.auth)
+    expect(trusted.cache).toEqual({ cacheLocation: 'localStorage' })
+    expect(session.cache).toEqual({ cacheLocation: 'sessionStorage' })
+    expect(trusted.auth?.postLogoutRedirectUri).toBe('https://bookkeeper.example')
+  })
 })

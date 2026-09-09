@@ -1,7 +1,12 @@
 import { z } from "zod";
+import {
+  canonicalProjectIds,
+  nullableProjectIdsSchema
+} from "./projectModels.js";
 
 const nullableText = z.string().max(4000).nullable();
 const epochMillis = z.number().int().nonnegative();
+const optionalRecordedByEmail = z.string().max(320).nullable().optional();
 
 export const transactionSchema = z.object({
   syncId: z.string().uuid(),
@@ -28,24 +33,66 @@ export const transactionSchema = z.object({
   ]),
   status: z.enum(["CONFIRMED", "PENDING"]),
   aiConfidence: z.number().min(0).max(1).nullable(),
-  deletedAt: epochMillis.nullable()
+  deletedAt: epochMillis.nullable(),
+  projectIds: nullableProjectIdsSchema,
+  recordedByUserId: z.string().uuid().nullable().optional(),
+  recordedByDisplayName: nullableText.optional(),
+  recordedByEmail: optionalRecordedByEmail
 }).strict();
 
+const transactionWriteSchema = z.preprocess((value) => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  const {
+    recordedByUserId: _recordedByUserId,
+    recordedByDisplayName: _recordedByDisplayName,
+    recordedByEmail: _recordedByEmail,
+    ...input
+  } = value as Record<string, unknown>;
+  return input;
+}, transactionSchema.omit({
+  recordedByUserId: true,
+  recordedByDisplayName: true,
+  recordedByEmail: true
+}));
+
 export const pushRequestSchema = z.object({
-  transactions: z.array(transactionSchema).min(1).max(200)
+  transactions: z.array(transactionWriteSchema).min(1).max(200)
 }).strict();
 
 export type ClientTransaction = z.infer<typeof transactionSchema>;
+export type ClientPayload = Omit<
+  ClientTransaction,
+  | "syncId"
+  | "serverVersion"
+  | "deletedAt"
+  | "recordedByUserId"
+  | "recordedByDisplayName"
+  | "recordedByEmail"
+>;
+export type StoredPayload = ClientPayload & {
+  projectIds?: string[];
+  recordedByUserId?: string | null;
+  recordedByEmail?: string | null;
+};
 
-export interface ServerTransaction extends ClientTransaction {
+export interface ServerTransaction extends Omit<ClientPayload, "projectIds"> {
+  syncId: string;
   serverVersion: number;
+  deletedAt: number | null;
+  projectIds: string[];
+  recordedByUserId: string | null;
+  recordedByDisplayName: string | null;
+  recordedByEmail: string | null;
 }
 
 export interface StoredTransaction {
   syncId: string;
   serverVersion: number;
-  payload: Omit<ClientTransaction, "syncId" | "serverVersion" | "deletedAt">;
+  payload: StoredPayload;
   deletedAt: number | null;
+  recordedByUserId: string | null;
+  recordedByDisplayName: string | null;
+  recordedByEmail: string | null;
 }
 
 export type SyncDecision = "insert" | "update" | "idempotent" | "conflict";
@@ -64,14 +111,43 @@ function canonical(value: unknown): string {
 
 export function clientPayload(
   transaction: ClientTransaction
-): StoredTransaction["payload"] {
+): ClientPayload {
   const {
     syncId: _syncId,
     serverVersion: _serverVersion,
     deletedAt: _deletedAt,
+    recordedByUserId: _recordedByUserId,
+    recordedByDisplayName: _recordedByDisplayName,
+    recordedByEmail: _recordedByEmail,
     ...payload
   } = transaction;
   return payload;
+}
+
+function comparableStoredPayload(payload: StoredPayload): ClientPayload {
+  const {
+    projectIds,
+    recordedByUserId: _recordedByUserId,
+    recordedByEmail: _recordedByEmail,
+    ...clientManaged
+  } = payload;
+  return {
+    ...clientManaged,
+    projectIds: canonicalProjectIds(projectIds ?? [])
+  };
+}
+
+function comparableIncomingPayload(
+  existing: StoredTransaction,
+  incoming: ClientTransaction
+): ClientPayload {
+  const payload = clientPayload(incoming);
+  return {
+    ...payload,
+    projectIds: payload.projectIds == null
+      ? canonicalProjectIds(existing.payload.projectIds ?? [])
+      : canonicalProjectIds(payload.projectIds)
+  };
 }
 
 export function decideSync(
@@ -83,7 +159,7 @@ export function decideSync(
   }
 
   const samePayload =
-    canonical(existing.payload) === canonical(clientPayload(incoming)) &&
+    canonical(comparableStoredPayload(existing.payload)) === canonical(comparableIncomingPayload(existing, incoming)) &&
     existing.deletedAt === incoming.deletedAt;
   if (samePayload) {
     return "idempotent";
@@ -97,9 +173,13 @@ export function toServerTransaction(
   stored: StoredTransaction
 ): ServerTransaction {
   return {
-    ...stored.payload,
+    ...comparableStoredPayload(stored.payload),
     syncId: stored.syncId,
     serverVersion: stored.serverVersion,
-    deletedAt: stored.deletedAt
+    deletedAt: stored.deletedAt,
+    projectIds: canonicalProjectIds(stored.payload.projectIds ?? []),
+    recordedByUserId: stored.recordedByUserId,
+    recordedByDisplayName: stored.recordedByDisplayName,
+    recordedByEmail: stored.recordedByEmail
   };
 }

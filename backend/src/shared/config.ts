@@ -3,6 +3,7 @@ export interface Config {
   authAudience: string;
   authScope: string;
   authJwksUri: string;
+  projectsEnabled: boolean;
   pgHost: string;
   pgDatabase: string;
   pgUser: string;
@@ -23,11 +24,19 @@ export function getConfig(): Config {
     throw new Error("PG_PORT must be a valid TCP port");
   }
 
+  const rawProjectsEnabled = process.env.PROJECTS_ENABLED?.trim();
+  const projectsEnabled = rawProjectsEnabled === "true"
+    ? true
+    : rawProjectsEnabled === undefined || rawProjectsEnabled === "false"
+      ? false
+      : false;
+
   return {
     authIssuer: required("AUTH_ISSUER").replace(/\/$/, ""),
     authAudience: required("AUTH_AUDIENCE"),
     authScope: process.env.AUTH_SCOPE?.trim() || "sync.readwrite",
     authJwksUri: required("AUTH_JWKS_URI"),
+    projectsEnabled,
     pgHost: required("PG_HOST"),
     pgDatabase: process.env.PG_DATABASE?.trim() || "aibookkeeper",
     pgUser: required("PG_USER"),

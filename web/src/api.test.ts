@@ -7,6 +7,31 @@ const sample = {} as Transaction
 afterEach(() => vi.unstubAllGlobals())
 
 describe('API authorization and permission boundaries', () => {
+  it('reads every sync page and keeps the latest version without duplicate rows', async () => {
+    const first = { ...sample, syncId: 'first', serverVersion: 1, amount: 10 }
+    const oldSecond = { ...sample, syncId: 'second', serverVersion: 2, amount: 20 }
+    const latestSecond = { ...oldSecond, serverVersion: 3, amount: 21 }
+    const third = { ...sample, syncId: 'third', serverVersion: 4, amount: 30 }
+    const responses = [
+      { transactions: [first, oldSecond], nextCursor: 2, hasMore: true },
+      { transactions: [latestSecond, third], nextCursor: 4, hasMore: false },
+    ]
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL) => new Response(JSON.stringify(responses.shift())))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', async () => 'token')
+    const result = await api.pull('family-ledger')
+    expect(result.cursor).toBe(4)
+    expect(result.transactions.map((row) => [row.syncId, row.amount])).toEqual([['first', 10], ['second', 21], ['third', 30]])
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(String(fetchMock.mock.calls[1][0])).toContain('cursor=2')
+  })
+
+  it('rejects stalled paging instead of returning an incomplete ledger as complete', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"transactions":[],"nextCursor":5,"hasMore":true}')))
+    const api = new BookkeeperApi('https://api.example/api', async () => 'token')
+    await expect(api.pull('ledger', 5)).rejects.toThrow('分页未能继续')
+  })
+
   it('loads the exact selected ledger category catalog', async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response('{"categories":[]}'))
     vi.stubGlobal('fetch', fetchMock)

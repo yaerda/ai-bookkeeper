@@ -93,11 +93,11 @@ async function authenticated<T>(
   }
 }
 
-export function familyLedgers(
+export async function familyLedgers(
   request: HttpRequest,
   context: InvocationContext
 ): Promise<HttpResponseInit> {
-  return authenticated(request, context, async (identity) => {
+  const response = await authenticated(request, context, async (identity) => {
     if (request.method === "POST") {
       const input = createLedgerSchema.parse(await request.json());
       return transaction(getConfig(), (client) =>
@@ -106,17 +106,19 @@ export function familyLedgers(
     }
     return transaction(getConfig(), (client) => listLedgers(client, identity));
   });
+  return { ...response, headers: { "Cache-Control": "no-store" } };
 }
 
-export function familyMembers(
+export async function familyMembers(
   request: HttpRequest,
   context: InvocationContext
 ): Promise<HttpResponseInit> {
-  return authenticated(request, context, (identity) =>
+  const response = await authenticated(request, context, (identity) =>
     transaction(getConfig(), (client) =>
       listMembers(client, identity, requestedLedgerId(request))
     )
   );
+  return { ...response, headers: { "Cache-Control": "no-store" } };
 }
 
 export function familyLedgerDelete(

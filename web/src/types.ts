@@ -41,6 +41,10 @@ export interface Transaction {
   status: TransactionStatus
   aiConfidence: number | null
   deletedAt: number | null
+  projectIds?: string[] | null
+  recordedByUserId?: string | null
+  recordedByDisplayName?: string | null
+  recordedByEmail?: string | null
 }
 
 export interface TransactionDraft {
@@ -52,12 +56,14 @@ export interface TransactionDraft {
   merchantName: string
   note: string
   date: string
+  projectIds?: string[] | null
 }
 
 export interface FamilyLedger {
   id: string
   name: string
   ownerEmail: string
+  ownerDisplayName?: string | null
   role: LedgerRole
   mode: LedgerMode
   isDefault?: boolean
@@ -67,6 +73,7 @@ export interface FamilyInvitation {
   id: string
   ledgerName: string
   inviterEmail: string
+  inviterDisplayName?: string | null
   role: Exclude<LedgerRole, 'OWNER'>
 }
 

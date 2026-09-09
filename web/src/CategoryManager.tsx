@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { CATEGORY_ICONS, categoriesForType, categoryIcon } from './categories'
+import { DialogBackdrop } from './DialogBackdrop'
 import type { CategoryDraft, LedgerCategory, TransactionType } from './types'
 
 export function CategoryForm({
@@ -69,7 +70,7 @@ export function CategoryManager({
   onRetry: () => void
 }) {
   const [type, setType] = useState<TransactionType>('EXPENSE')
-  return <div className="drawer-backdrop" onMouseDown={onClose}>
+  return <DialogBackdrop className="drawer-backdrop" onMouseDown={onClose}>
     <aside className="drawer" aria-label="账本分类" onMouseDown={(event) => event.stopPropagation()}>
       <div className="modal-header"><div><p className="eyebrow">账本分类</p><h2>{ledgerName}</h2></div><button className="icon-button" aria-label="关闭" onClick={onClose}>×</button></div>
       <p className="privacy-settings-note">分类名称和图标随此账本共享，其他账本不受影响。所有者和可编辑成员均可新增分类。</p>
@@ -80,5 +81,5 @@ export function CategoryManager({
       {editable && !loading && !error && <CategoryForm key={type} type={type} onCreate={onCreate} />}
       {!editable && <p className="permission-note">你拥有仅查看权限，不能新增分类。</p>}
     </aside>
-  </div>
+  </DialogBackdrop>
 }

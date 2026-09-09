@@ -1,11 +1,28 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { AccountInfo } from '@azure/msal-browser'
 import { apiConfig, configError } from './config'
-import { getAccessToken, login, logout, msalInstance } from './auth'
+import { getAccessToken, getAuthSnapshot, login, logout, reauthenticate, retryAuthentication, subscribeAuth } from './auth'
 import { ApiError, BookkeeperApi } from './api'
+import { invitationOwnerLabel, ledgerOwnerLabel } from './familyLabels'
 import { categoriesForType, categoryIcon, mergeCategories, transactionCategoryFields } from './categories'
 import { CategoryForm, CategoryManager } from './CategoryManager'
+import { DialogBackdrop } from './DialogBackdrop'
+import { LoadingDialog } from './LoadingDialog'
+import { ExpenseCategoryChart } from './ExpenseCategoryChart'
+import type { InventoryGrant, InventoryUnlockResult } from './inventory/types'
+import { useSensitiveDisplay } from './useSensitiveDisplay'
+import { useAccountProfile } from './useAccountProfile'
+import { useInventoryPeriod } from './inventory/useInventoryPeriod'
+import { InventoryEntryLauncher } from './inventory/InventoryEntryLauncher'
+import { PresentationProvider } from './PresentationProvider'
+import { MASKED_AMOUNT, presentationValue, usePresentationMode } from './presentationMode'
+import { PrivacyExpiryDialog } from './PrivacyExpiryDialog'
+import { PrivacyPasscodeInput } from './PrivacyPasscodeInput'
+import { isAbortError, isInventoryLockError } from './inventory/errors'
+import './inventory/inventory.css'
+import bookkeeperIcon from './assets/bookkeeper-icon.png'
 import { compareTransactionChronology, localDateValue, transactionDateMillis } from './dates'
+import { loadSelectedLedgerId, resolveSelectedLedgerId, saveSelectedLedgerId } from './ledgerSelection'
 import {
   calculateMonthlyExpenses,
   calculateMonthlyTrend,
@@ -18,10 +35,22 @@ import { canEditLedger, canManageMembers, getSyncLedgerId } from './permissions'
 import { loadAccountPrivacy, privacyErrorMessage, validatePasscode } from './privacy'
 import type { PrivacySettings, PrivacySettingsUpdate } from './privacy'
 import {
-  loadDisplayName,
-  saveDisplayName,
+  accountDisplayLabel,
+  DEFAULT_ACCOUNT_LABEL,
+  isProfileAbort,
+  profileErrorMessage,
   validateDisplayName,
 } from './profile'
+import type { AccountProfile } from './profile'
+import { AccountIdentitySummary } from './AccountIdentitySummary'
+import { TransactionRecorderBadge } from './TransactionRecorderBadge'
+import { ProjectSelector } from './projects/ProjectSelector'
+import type { ProjectBinding, ProjectSelection } from './projects/types'
+import { useProjects } from './projects/useProjects'
+import { parseProjectIds } from './projects/validation'
+import { transactionsForProject } from './projects/selection'
+import { StatementImportEntry } from './statements/StatementImportEntry'
+import { AuthRecoveryScreen, EmailCodeHelp } from './AuthRecoveryScreen'
 import type {
   CategoryDraft,
   FamilyInvitation,
@@ -38,6 +67,10 @@ const currency = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: '
 const dateTitle = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' })
 const GITHUB_URL = 'https://github.com/yaerda/ai-bookkeeper'
 const ANDROID_DOWNLOAD_URL = `${GITHUB_URL}/releases/latest/download/ai-bookkeeper-latest.apk`
+const MonthlyInventory = lazy(() => import('./inventory/MonthlyInventory').then((module) => ({ default: module.MonthlyInventory })))
+const AiEntryLauncher = lazy(() => import('./ai/AiEntryLauncher').then((module) => ({ default: module.AiEntryLauncher })))
+const ProjectManagerDialog = lazy(() => import('./projects/ProjectManagerDialog').then((module) => ({ default: module.ProjectManagerDialog })))
+const ProjectStatistics = lazy(() => import('./projects/ProjectStatistics').then((module) => ({ default: module.ProjectStatistics })))
 
 function monthValue(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
@@ -80,15 +113,21 @@ function makeDraft(transaction: Transaction | undefined, categories: LedgerCateg
       }
 }
 
-function LoginScreen({ error }: { error?: string }) {
+export function LoginScreen({ error, rememberDevice = false, onLogin = login, onRetry }: {
+  error?: string
+  rememberDevice?: boolean
+  onLogin?: (rememberDevice: boolean) => Promise<void>
+  onRetry?: () => Promise<void>
+}) {
   const [loginError, setLoginError] = useState('')
   const [isSigningIn, setIsSigningIn] = useState(false)
+  const [remember, setRemember] = useState(rememberDevice)
 
   const handleLogin = async () => {
     setLoginError('')
     setIsSigningIn(true)
     try {
-      await login()
+      await onLogin(remember)
     } catch (reason) {
       setLoginError(reason instanceof Error ? reason.message : '登录失败，请重试')
     } finally {
@@ -99,11 +138,13 @@ function LoginScreen({ error }: { error?: string }) {
   return (
     <main className="login-page">
       <section className="login-card">
-        <div className="brand-mark" aria-hidden="true">账</div>
+        <img className="brand-mark" src={bookkeeperIcon} alt="" aria-hidden="true" />
         <p className="eyebrow">AI BOOKKEEPER</p>
         <h1>聪明记账，清晰生活</h1>
         <p className="login-copy">安全同步你的收支记录，并在每一笔消费中看见生活的方向。</p>
         {(error || loginError) && <div className="alert error" role="alert">{error || loginError}</div>}
+        <label className="trusted-device-choice"><input type="checkbox" checked={remember} disabled={isSigningIn} onChange={(event) => setRemember(event.target.checked)} /><span>在此个人设备保持登录</span></label>
+        <p className="trusted-device-note">仅在个人设备选择。应用会使用持久缓存，但是否再次验证仍受 Microsoft 会话策略控制。</p>
         <button
           className="primary wide"
           onClick={() => void handleLogin()}
@@ -111,6 +152,8 @@ function LoginScreen({ error }: { error?: string }) {
         >
           {isSigningIn ? '正在跳转登录…' : '使用邮箱验证码登录'}
         </button>
+        {onRetry && error && <button className="secondary wide" disabled={isSigningIn} onClick={() => void onRetry().catch((reason: unknown) => setLoginError(reason instanceof Error ? reason.message : '连接恢复失败'))}>重试连接</button>}
+        <EmailCodeHelp />
         <a className="download-link wide" href={ANDROID_DOWNLOAD_URL}>
           <span aria-hidden="true">↓</span>
           下载 Android 客户端
@@ -121,7 +164,7 @@ function LoginScreen({ error }: { error?: string }) {
   )
 }
 
-function PasscodePrompt({
+function PasscodePrompt<T>({
   onVerify,
   title,
   description,
@@ -129,10 +172,10 @@ function PasscodePrompt({
   onCancel,
   onLogout,
 }: {
-  onVerify: (passcode: string) => Promise<void>
+  onVerify: (passcode: string) => Promise<T>
   title: string
   description: string
-  onSuccess?: () => void
+  onSuccess?: (result: T) => void
   onCancel?: () => void
   onLogout?: () => void
 }) {
@@ -151,8 +194,8 @@ function PasscodePrompt({
     setChecking(true)
     setError('')
     try {
-      await onVerify(passcode)
-      if (active.current) onSuccess?.()
+      const result = await onVerify(passcode)
+      if (active.current) onSuccess?.(result)
     } catch (reason) {
       if (active.current) setError(privacyErrorMessage(reason))
     } finally {
@@ -165,8 +208,8 @@ function PasscodePrompt({
     <p className="eyebrow">隐私保护</p>
     <h2>{title}</h2>
     <p>{description}</p>
-    <form onSubmit={(event) => void submit(event)}>
-      <label>隐私口令<input autoFocus type="password" autoComplete="current-password" value={passcode} onChange={(event) => setPasscode(event.target.value)} /></label>
+    <form autoComplete="off" onSubmit={(event) => void submit(event)}>
+      <label>隐私口令<PrivacyPasscodeInput purpose="verify" autoFocus value={passcode} onChange={(event) => setPasscode(event.target.value)} /></label>
       {error && <div className="field-error" role="alert">{error}</div>}
       <button className="primary wide" disabled={checking || !passcode}>{checking ? '验证中…' : '确认'}</button>
     </form>
@@ -177,7 +220,7 @@ function PasscodePrompt({
   </section>
 
   if (!onCancel) return <main className="login-page">{content}</main>
-  return <div className="modal-backdrop" onMouseDown={onCancel}><div onMouseDown={(event) => event.stopPropagation()}>{content}</div></div>
+  return <DialogBackdrop onMouseDown={onCancel}><div className="passcode-dialog" onMouseDown={(event) => event.stopPropagation()}>{content}</div></DialogBackdrop>
 }
 
 function PrivacySettingsModal({
@@ -248,16 +291,16 @@ function PrivacySettingsModal({
     }
   }
 
-  return <div className="modal-backdrop" onMouseDown={saving ? undefined : onClose}>
+  return <DialogBackdrop onMouseDown={saving ? undefined : onClose}>
     <section className="modal privacy-settings-modal" role="dialog" aria-modal="true" aria-labelledby="privacy-settings-title" onMouseDown={(event) => event.stopPropagation()}>
       <div className="modal-header"><div><p className="eyebrow">账号隐私</p><h2 id="privacy-settings-title">隐私口令</h2></div><button className="icon-button" aria-label="关闭" disabled={saving} onClick={onClose}>×</button></div>
       <p className="privacy-settings-note">设置跟随当前登录账号，在不同设备和浏览器生效。云端只保存加盐口令校验值，不保存明文；清除浏览器数据不会移除口令。</p>
-      <form className="privacy-settings-form" onSubmit={(event) => void save(event)}>
-        {hasPasscode && <label>当前口令<input autoFocus required type="password" autoComplete="current-password" value={currentPasscode} onChange={(event) => setCurrentPasscode(event.target.value)} /></label>}
-        <label>{hasPasscode ? '新口令（不修改请留空）' : '设置口令'}<input autoFocus={!hasPasscode} required={!hasPasscode} type="password" autoComplete="new-password" value={newPasscode} onChange={(event) => setNewPasscode(event.target.value)} /></label>
-        {(!hasPasscode || newPasscode) && <label>确认新口令<input required type="password" autoComplete="new-password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>}
+      <form className="privacy-settings-form" autoComplete="off" onSubmit={(event) => void save(event)}>
+        {hasPasscode && <label>当前口令<PrivacyPasscodeInput purpose="current" autoFocus required value={currentPasscode} onChange={(event) => setCurrentPasscode(event.target.value)} /></label>}
+        <label>{hasPasscode ? '新口令（不修改请留空）' : '设置口令'}<PrivacyPasscodeInput purpose="new" autoFocus={!hasPasscode} required={!hasPasscode} value={newPasscode} onChange={(event) => setNewPasscode(event.target.value)} /></label>
+        {(!hasPasscode || newPasscode) && <label>确认新口令<PrivacyPasscodeInput purpose="confirmation" required value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label>}
         <label className="privacy-toggle"><input type="checkbox" checked={requireOnLogin} onChange={(event) => setRequireOnLogin(event.target.checked)} /><span><strong>登录后需要口令解锁</strong><small>任何浏览器完成 Microsoft 登录后，仍需验证账号口令</small></span></label>
-        <label className="privacy-toggle"><input type="checkbox" checked={requireForIncome} onChange={(event) => setRequireForIncome(event.target.checked)} /><span><strong>展示收入时验证口令</strong><small>每次开启 5 分钟展示前验证</small></span></label>
+        <label className="privacy-toggle"><input type="checkbox" checked={requireForIncome} onChange={(event) => setRequireForIncome(event.target.checked)} /><span><strong>展示收入或月度盘点时验证口令</strong><small>两者共用一次验证和 5 分钟展示窗口；盘点需要开启此项</small></span></label>
         {error && <div className="field-error" role="alert">{error}</div>}
         <div className="modal-actions">
           {hasPasscode && <button type="button" className="danger-link" disabled={saving || !currentPasscode} onClick={() => void clearPasscode()}>关闭并清除口令</button>}
@@ -266,56 +309,97 @@ function PrivacySettingsModal({
         </div>
       </form>
     </section>
-  </div>
+  </DialogBackdrop>
 }
 
 function DisplayNameModal({
   currentName,
+  currentVersion,
   loginName,
   onClose,
   onSave,
+  onRefresh,
 }: {
   currentName: string
+  currentVersion: number
   loginName: string
   onClose: () => void
-  onSave: (name: string) => void
+  onSave: (name: string, version: number) => Promise<void>
+  onRefresh: () => Promise<AccountProfile>
 }) {
   const [name, setName] = useState(currentName)
+  const [version, setVersion] = useState(currentVersion)
   const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const active = useRef(true)
+  useEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
 
-  const save = (event: React.FormEvent) => {
-    event.preventDefault()
-    if (!validateDisplayName(name)) {
+  const save = async (value: string, reset = false) => {
+    if (busy) return
+    if (!reset && !validateDisplayName(value)) {
       setError('显示名称需要为 1 到 50 个字符')
       return
     }
-    onSave(name)
-    onClose()
+    setBusy(true)
+    setError('')
+    try {
+      await onSave(reset ? '' : value, version)
+      if (active.current) onClose()
+    } catch (reason) {
+      if (active.current && !isProfileAbort(reason)) setError(profileErrorMessage(reason))
+    } finally {
+      if (active.current) setBusy(false)
+    }
   }
 
-  return <div className="modal-backdrop" onMouseDown={onClose}>
-    <section className="modal privacy-settings-modal" role="dialog" aria-modal="true" aria-labelledby="display-name-title" onMouseDown={(event) => event.stopPropagation()}>
-      <div className="modal-header"><div><p className="eyebrow">个人资料</p><h2 id="display-name-title">修改显示名称</h2></div><button className="icon-button" aria-label="关闭" onClick={onClose}>×</button></div>
-      <p className="privacy-settings-note">名称按登录账号保存在当前浏览器中，只改变页面问候语和账户菜单，不会修改账本名称。</p>
-      <form className="privacy-settings-form" onSubmit={save}>
-        <label>显示名称<input autoFocus maxLength={50} value={name} onChange={(event) => { setName(event.target.value); setError('') }} /></label>
-        {error && <div className="field-error" role="alert">{error}</div>}
-        <div className="modal-actions">
-          <button type="button" className="danger-link" onClick={() => { onSave(''); onClose() }}>恢复登录名称（{loginName}）</button>
-          <button type="button" className="secondary" onClick={onClose}>取消</button>
-          <button className="primary">保存名称</button>
-        </div>
+  const reload = async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const next = await onRefresh()
+      if (active.current) {
+        setName(next.displayName ?? loginName)
+        setVersion(next.version)
+        setError('')
+      }
+    } catch (reason) {
+      if (active.current && !isProfileAbort(reason)) setError(profileErrorMessage(reason))
+    } finally {
+      if (active.current) setBusy(false)
+    }
+  }
+
+  return <DialogBackdrop className="modal-backdrop transaction-modal-backdrop" onMouseDown={busy ? undefined : onClose}>
+    <section className="modal transaction-modal" role="dialog" aria-modal="true" aria-labelledby="display-name-title" onMouseDown={(event) => event.stopPropagation()}>
+      <div className="modal-header"><div><p className="eyebrow">个人资料</p><h2 id="display-name-title">修改显示名称</h2></div><button className="icon-button" aria-label="关闭" disabled={busy} onClick={onClose}>×</button></div>
+      <form id="display-name-form" className="transaction-modal-content privacy-settings-form" onSubmit={(event) => { event.preventDefault(); void save(name) }}>
+        <p className="privacy-settings-note">名称保存在登录账号的云端资料中，在不同浏览器和设备通用，也用于家庭成员和月度盘点。不会修改 Microsoft 账号或账本名称。</p>
+        <label>显示名称<input autoFocus maxLength={50} disabled={busy} value={name} onChange={(event) => setName(event.target.value)} /></label>
+        <button type="button" className="danger-link" disabled={busy} onClick={() => void save('', true)}>恢复登录名称（{loginName}）</button>
+        {error && <div className="field-error" role="alert">{error}<button type="button" className="small-button" disabled={busy} onClick={() => void reload()}>重新读取云端名称</button></div>}
       </form>
+      <div className="modal-actions transaction-modal-actions">
+        <button type="button" className="secondary" disabled={busy} onClick={onClose}>取消</button>
+        <button form="display-name-form" className="primary" disabled={busy}>{busy ? '正在同步…' : '保存到云端'}</button>
+      </div>
     </section>
-  </div>
+  </DialogBackdrop>
 }
 
-function TransactionModal({
+export function TransactionModal({
   transaction,
   categories,
   categoriesLoading,
   categoriesError,
   ledgerName,
+  showRecordedBy = false,
+  projects,
+  projectsLoading,
+  projectsError,
+  onRetryProjects,
   saving,
   onClose,
   onSave,
@@ -327,6 +411,11 @@ function TransactionModal({
   categoriesLoading: boolean
   categoriesError: string
   ledgerName: string
+  showRecordedBy?: boolean
+  projects: readonly ProjectBinding[]
+  projectsLoading: boolean
+  projectsError: string
+  onRetryProjects: () => void
   saving: boolean
   onClose: () => void
   onSave: (draft: TransactionDraft) => Promise<void>
@@ -334,6 +423,8 @@ function TransactionModal({
   onRetryCategories: () => void
 }) {
   const [input, setDraft] = useState(() => makeDraft(transaction, categories))
+  const [projectSelection, setProjectSelection] = useState<ProjectSelection>(() =>
+    transaction ? parseProjectIds(transaction.projectIds) : undefined)
   const draft = !input.categoryName && (!transaction || input.type !== transaction.type)
     ? { ...input, categoryName: categoriesForType(categories, input.type)[0]?.name ?? '' }
     : input
@@ -346,60 +437,66 @@ function TransactionModal({
     setDraft((current) => ({ ...current, [key]: value }))
 
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
-      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="transaction-title" onMouseDown={(event) => event.stopPropagation()}>
+    <DialogBackdrop className="modal-backdrop transaction-modal-backdrop" role="presentation" onMouseDown={onClose}>
+      <section className="modal transaction-modal" role="dialog" aria-modal="true" aria-labelledby="transaction-title" onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div>
             <p className="eyebrow">手动记录</p>
             <h2 id="transaction-title">{transaction ? '编辑交易' : '添加交易'}</h2>
+            {transaction && showRecordedBy && <TransactionRecorderBadge transaction={transaction} />}
           </div>
           <button className="icon-button" aria-label="关闭" onClick={onClose}>×</button>
         </div>
-        <div className="type-toggle">
-          {(['EXPENSE', 'INCOME'] as TransactionType[]).map((type) => (
-            <button
-              key={type}
-              className={draft.type === type ? 'active' : ''}
-              disabled={saving || categoriesLoading}
-              onClick={() => {
-                setDraft((current) => ({ ...current, type, categoryName: categoriesForType(categories, type)[0]?.name ?? '' }))
-                setAddingCategory(false)
-              }}
-            >
-              {type === 'EXPENSE' ? '支出' : '收入'}
-            </button>
-          ))}
+        <div className="transaction-modal-content">
+          <div className="type-toggle">
+            {(['EXPENSE', 'INCOME'] as TransactionType[]).map((type) => (
+              <button
+                key={type}
+                className={draft.type === type ? 'active' : ''}
+                disabled={saving || categoriesLoading}
+                onClick={() => {
+                  setDraft((current) => ({ ...current, type, categoryName: categoriesForType(categories, type)[0]?.name ?? '' }))
+                  setAddingCategory(false)
+                }}
+              >
+                {type === 'EXPENSE' ? '支出' : '收入'}
+              </button>
+            ))}
+          </div>
+          <label className="amount-field">
+            <span>金额</span>
+            <div><b>¥</b><input autoFocus type="number" min="0.01" step="0.01" value={draft.amount || ''} onChange={(e) => update('amount', Number(e.target.value))} /></div>
+          </label>
+          <div className="form-grid">
+            <label>日期<input type="date" value={draft.date} onChange={(e) => update('date', e.target.value)} /></label>
+            <label>分类<select aria-label="分类" disabled={categoriesLoading || Boolean(categoriesError)} value={draft.categoryName} onChange={(e) => update('categoryName', e.target.value)}>
+              {missingCategory && <option value={draft.categoryName}>{originalCategory ? `${draft.categoryName || '未分类'}（原分类）` : '请选择分类'}</option>}
+              {options.map((category) => <option key={category.id} value={category.name}>{categoryIcon(category.icon, category.name)} {category.name}</option>)}
+            </select></label>
+            <label>商户<input maxLength={100} placeholder="例如：社区超市" value={draft.merchantName} onChange={(e) => update('merchantName', e.target.value)} /></label>
+            <label>备注<input maxLength={300} placeholder="可选" value={draft.note} onChange={(e) => update('note', e.target.value)} /></label>
+          </div>
+          <ProjectSelector projects={projects} selection={projectSelection} onChange={setProjectSelection}
+            loading={projectsLoading} error={projectsError} onRetry={onRetryProjects} disabled={saving}
+            defaultSelectionMode={transaction ? 'snapshot' : 'automatic'} />
+          <div className="category-picker-note"><span>分类来自「{ledgerName}」，随账本共享。</span><button className="small-button" disabled={saving || categoriesLoading || Boolean(categoriesError)} onClick={() => setAddingCategory((current) => !current)}>＋ 新增分类</button></div>
+          {categoriesLoading && <p className="muted">正在读取当前账本分类…</p>}
+          {categoriesError && <div className="field-error" role="alert">{categoriesError} <button className="small-button" onClick={onRetryCategories}>重试</button></div>}
+          {addingCategory && <CategoryForm key={draft.type} type={draft.type} onCancel={() => setAddingCategory(false)} onCreate={async (input) => {
+            const created = await onCreateCategory(input)
+            update('categoryName', created.name)
+            setAddingCategory(false)
+            return created
+          }} />}
         </div>
-        <label className="amount-field">
-          <span>金额</span>
-          <div><b>¥</b><input autoFocus type="number" min="0.01" step="0.01" value={draft.amount || ''} onChange={(e) => update('amount', Number(e.target.value))} /></div>
-        </label>
-        <div className="form-grid">
-          <label>日期<input type="date" value={draft.date} onChange={(e) => update('date', e.target.value)} /></label>
-          <label>分类<select aria-label="分类" disabled={categoriesLoading || Boolean(categoriesError)} value={draft.categoryName} onChange={(e) => update('categoryName', e.target.value)}>
-            {missingCategory && <option value={draft.categoryName}>{originalCategory ? `${draft.categoryName || '未分类'}（原分类）` : '请选择分类'}</option>}
-            {options.map((category) => <option key={category.id} value={category.name}>{categoryIcon(category.icon, category.name)} {category.name}</option>)}
-          </select></label>
-          <label>商户<input maxLength={100} placeholder="例如：社区超市" value={draft.merchantName} onChange={(e) => update('merchantName', e.target.value)} /></label>
-          <label>备注<input maxLength={300} placeholder="可选" value={draft.note} onChange={(e) => update('note', e.target.value)} /></label>
-        </div>
-        <div className="category-picker-note"><span>分类来自「{ledgerName}」，随账本共享。</span><button className="small-button" disabled={saving || categoriesLoading || Boolean(categoriesError)} onClick={() => setAddingCategory((current) => !current)}>＋ 新增分类</button></div>
-        {categoriesLoading && <p className="muted">正在读取当前账本分类…</p>}
-        {categoriesError && <div className="field-error" role="alert">{categoriesError} <button className="small-button" onClick={onRetryCategories}>重试</button></div>}
-        {addingCategory && <CategoryForm key={draft.type} type={draft.type} onCancel={() => setAddingCategory(false)} onCreate={async (input) => {
-          const created = await onCreateCategory(input)
-          update('categoryName', created.name)
-          setAddingCategory(false)
-          return created
-        }} />}
-        <div className="modal-actions">
+        <div className="modal-actions transaction-modal-actions">
           <button className="secondary" onClick={onClose}>取消</button>
-          <button className="primary" disabled={saving || categoriesLoading || Boolean(categoriesError) || addingCategory || (missingCategory && !originalCategory) || draft.amount <= 0 || !draft.date} onClick={() => void onSave(draft)}>
+          <button className="primary" data-testid="transaction-save" disabled={saving || categoriesLoading || Boolean(categoriesError) || addingCategory || (missingCategory && !originalCategory) || draft.amount <= 0 || !draft.date} onClick={() => void onSave({ ...draft, projectIds: projectSelection })}>
             {saving ? '保存中…' : '保存交易'}
           </button>
         </div>
       </section>
-    </div>
+    </DialogBackdrop>
   )
 }
 
@@ -415,7 +512,7 @@ function CreateLedgerModal({
   const [name, setName] = useState('')
   const [mode, setMode] = useState<FamilyLedger['mode']>('PERSONAL')
   return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
+    <DialogBackdrop role="presentation" onMouseDown={onClose}>
       <section className="modal" role="dialog" aria-modal="true" aria-labelledby="create-ledger-title" onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div><p className="eyebrow">账本管理</p><h2 id="create-ledger-title">新建账本</h2></div>
@@ -431,7 +528,7 @@ function CreateLedgerModal({
           <button className="primary" disabled={saving || !name.trim()} onClick={() => void onCreate(name.trim(), mode)}>{saving ? '创建中…' : '创建账本'}</button>
         </div>
       </section>
-    </div>
+    </DialogBackdrop>
   )
 }
 
@@ -451,7 +548,7 @@ function LedgerDrawer({
   onManage: () => void
 }) {
   return (
-    <div className="drawer-backdrop" onMouseDown={onClose}>
+    <DialogBackdrop className="drawer-backdrop" onMouseDown={onClose}>
       <aside className="drawer ledger-drawer" aria-label="选择账本" onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div><p className="eyebrow">账本切换</p><h2>我的账本</h2></div>
@@ -479,6 +576,7 @@ function LedgerDrawer({
                     {' · '}
                     {ledger.role === 'OWNER' ? '所有者' : ledger.role === 'EDITOR' ? '可编辑' : '仅查看'}
                   </small>
+                  {ledger.mode === 'FAMILY' && <small className="ledger-owner-label">所有者：{ledgerOwnerLabel(ledger)}</small>}
                 </span>
                 {selected && <span className="ledger-selected-mark" aria-label="当前账本">✓</span>}
               </button>
@@ -487,7 +585,7 @@ function LedgerDrawer({
         </div>
         {selectedLedgerId && <button className="secondary wide manage-ledger-button" onClick={onManage}>管理当前账本</button>}
       </aside>
-    </div>
+    </DialogBackdrop>
   )
 }
 
@@ -502,6 +600,7 @@ function MonthPicker({
   onClose: () => void
   onSelect: (month: string) => void
 }) {
+  const { enabled: presenting } = usePresentationMode()
   const currentYear = new Date().getFullYear()
   const selectedYear = Number(selectedMonth.slice(0, 4))
   const firstYear = Math.min(currentYear, selectedYear) - 10
@@ -520,7 +619,7 @@ function MonthPicker({
   }, [])
 
   return (
-    <div className="month-picker-backdrop" onMouseDown={onClose}>
+    <DialogBackdrop className="month-picker-backdrop" onMouseDown={onClose}>
       <section className="month-picker" role="dialog" aria-modal="true" aria-label="选择月份" onMouseDown={(event) => event.stopPropagation()}>
         <header className="month-picker-header">
           <div><p className="eyebrow">月份总览</p><h2>{monthLabel(selectedMonth)}</h2></div>
@@ -533,7 +632,7 @@ function MonthPicker({
               <div className="month-grid">
                 {Array.from({ length: 12 }, (_, index) => {
                   const value = `${year}-${String(index + 1).padStart(2, '0')}`
-                  const expense = formatCompactAmount(expenses[value] ?? 0)
+                  const expense = presenting ? MASKED_AMOUNT : formatCompactAmount(expenses[value] ?? 0)
                   const selected = value === selectedMonth
                   return (
                     <button
@@ -552,7 +651,7 @@ function MonthPicker({
           ))}
         </div>
       </section>
-    </div>
+    </DialogBackdrop>
   )
 }
 
@@ -560,18 +659,22 @@ function CategoryDetailDrawer({
   categoryName,
   transactions,
   editable,
+  showRecordedBy = false,
   onClose,
   onEdit,
 }: {
   categoryName: string
   transactions: Transaction[]
   editable: boolean
+  showRecordedBy?: boolean
   onClose: () => void
   onEdit: (transaction: Transaction) => void
 }) {
+  const { enabled: presenting } = usePresentationMode()
+  const money = (amount: number) => presentationValue(currency.format(amount), presenting)
   const total = transactions.reduce((sum, item) => sum + item.amount, 0)
   return (
-    <div className="drawer-backdrop" onMouseDown={onClose}>
+    <DialogBackdrop className="drawer-backdrop" onMouseDown={onClose}>
       <aside className="drawer category-detail-drawer" aria-label={`${categoryName}支出明细`} onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div><p className="eyebrow">分类明细</p><h2>{categoryName}</h2></div>
@@ -579,33 +682,38 @@ function CategoryDetailDrawer({
         </div>
         <div className="category-detail-summary">
           <span>本月支出</span>
-          <strong>{currency.format(total)}</strong>
+          <strong>{money(total)}</strong>
           <small>{transactions.length} 笔记录</small>
         </div>
         <div className="category-detail-list">
           {transactions.map((item) => (
-            <button className="transaction-row" key={item.syncId} disabled={!editable} onClick={() => onEdit(item)}>
+            <button className="transaction-row" key={item.syncId} disabled={!editable || presenting} onClick={() => onEdit(item)}>
               <span className="category-dot" style={{ backgroundColor: item.categoryColor || '#7A8B85' }}>{categorySymbol(item)}</span>
               <span className="transaction-info">
                 <strong>{item.merchantName || item.categoryName || '未分类'}</strong>
-                <small>{new Date(item.date).toLocaleDateString('zh-CN')}{item.note ? ` · ${item.note}` : ''}</small>
+                <small>{new Date(item.date).toLocaleDateString('zh-CN')}{item.note && !presenting ? ` · ${item.note}` : ''}</small>
+                {showRecordedBy && <TransactionRecorderBadge transaction={item} />}
               </span>
-              <span className="transaction-amount expense">-{currency.format(item.amount)}</span>
+              <span className="transaction-amount expense">-{money(item.amount)}</span>
             </button>
           ))}
         </div>
       </aside>
-    </div>
+    </DialogBackdrop>
   )
 }
 
 function TwelveMonthTrend({
   transactions,
   endMonth,
+  sensitiveVisible,
 }: {
   transactions: Transaction[]
   endMonth: string
+  sensitiveVisible: boolean
 }) {
+  const { enabled: presenting } = usePresentationMode()
+  const money = (amount: number) => presentationValue(currency.format(amount), presenting)
   type TrendSeries = 'income' | 'expense' | 'balance'
   const seriesMeta: Record<TrendSeries, { label: string }> = {
     income: { label: '收入' },
@@ -614,6 +722,7 @@ function TwelveMonthTrend({
   }
   const scrollRef = useRef<HTMLDivElement>(null)
   const [visibleSeries, setVisibleSeries] = useState<TrendSeries[]>(['expense'])
+  const activeSeries = visibleSeries.filter((series) => series === 'expense' || sensitiveVisible)
   const points = useMemo(
     () => calculateMonthlyTrend(transactions, endMonth),
     [endMonth, transactions],
@@ -622,8 +731,8 @@ function TwelveMonthTrend({
   const height = 170
   const plotTop = 18
   const plotBottom = 126
-  const values = visibleSeries.length
-    ? points.flatMap((point) => visibleSeries.map((series) => point[series]))
+  const values = activeSeries.length
+    ? points.flatMap((point) => activeSeries.map((series) => point[series]))
     : [0]
   const minimum = Math.min(0, ...values)
   const maximum = Math.max(1, ...values)
@@ -633,6 +742,7 @@ function TwelveMonthTrend({
   const line = (key: 'income' | 'expense' | 'balance') =>
     points.map((point, index) => `${x(index)},${y(point[key])}`).join(' ')
   const axisLabel = (value: number) => {
+    if (presenting) return MASKED_AMOUNT
     if (value === 0) return '¥0'
     const formatted = formatCompactAmount(Math.abs(value))
     return `${value < 0 ? '-' : ''}¥${formatted}`
@@ -654,13 +764,14 @@ function TwelveMonthTrend({
   return (
     <section className="trend-section">
       <div className="trend-heading">
-        <div><h3>近 12 个月趋势</h3><p>滚轮可左右查看完整时间轴</p></div>
+        <div><h3>近 12 个月趋势</h3><p>{sensitiveVisible ? '滚轮可左右查看完整时间轴' : '收入与结余请先通过眼睛或隐私开关解锁'}</p></div>
         <div className="trend-legend">
           {(Object.keys(seriesMeta) as TrendSeries[]).map((series) => (
             <button
               key={series}
-              className={`${series}${visibleSeries.includes(series) ? ' active' : ''}`}
-              aria-pressed={visibleSeries.includes(series)}
+              className={`${series}${activeSeries.includes(series) ? ' active' : ''}`}
+              aria-pressed={activeSeries.includes(series)}
+              disabled={series !== 'expense' && !sensitiveVisible}
               onClick={() => toggleSeries(series)}
             >
               {seriesMeta[series].label}
@@ -695,14 +806,14 @@ function TwelveMonthTrend({
             {minimum < 0 && (
               <line className="trend-zero-line" x1="0" x2={width - 20} y1={y(0)} y2={y(0)} />
             )}
-            {visibleSeries.map((series) => (
+            {activeSeries.map((series) => (
               <polyline className={`trend-line ${series}`} key={series} points={line(series)} />
             ))}
             {points.map((point, index) => (
               <g key={point.month}>
-                {visibleSeries.map((series) => (
+                {activeSeries.map((series) => (
                   <circle className={`trend-point ${series}`} key={series} cx={x(index)} cy={y(point[series])} r="3">
-                    <title>{point.month} {seriesMeta[series].label} {currency.format(point[series])}</title>
+                    <title>{point.month} {seriesMeta[series].label} {money(point[series])}</title>
                   </circle>
                 ))}
                 <text className="trend-month-label" x={x(index)} y="154" textAnchor="middle">{point.label}</text>
@@ -748,13 +859,13 @@ function FamilyPanel({
   const owner = canManageMembers(ledger?.role)
 
   return (
-    <div className="drawer-backdrop" onMouseDown={onClose}>
+    <DialogBackdrop className="drawer-backdrop" onMouseDown={onClose}>
       <aside className="drawer" onMouseDown={(event) => event.stopPropagation()}>
         <div className="modal-header">
           <div><p className="eyebrow">家庭账本</p><h2>{ledger?.name ?? '邀请与成员'}</h2></div>
           <button className="icon-button" aria-label="关闭" onClick={onClose}>×</button>
         </div>
-        {invitations.length > 0 && <section className="drawer-section"><h3>待接受邀请</h3>{invitations.map((item) => <div className="member-row" key={item.id}><div><strong>{item.ledgerName}</strong><small>{item.inviterEmail} 邀请你 · {item.role}</small></div><button className="small-button" onClick={() => void onAccept(item.id)}>接受</button></div>)}</section>}
+        {invitations.length > 0 && <section className="drawer-section"><h3>待接受邀请</h3>{invitations.map((item) => <div className="member-row" key={item.id}><div><strong>{item.ledgerName}</strong><small>{invitationOwnerLabel(item)} 邀请你 · {item.role}</small></div><button className="small-button" onClick={() => void onAccept(item.id)}>接受</button></div>)}</section>}
         {ledger && owner && <section className="drawer-section mode-settings">
           <div className="mode-heading"><div><h3>账本模式</h3><p>{ledger.mode === 'FAMILY' ? '家庭账本可与受邀成员共同使用。' : '个人账本仅你自己可访问。'}</p></div><span className={`mode-badge ${ledger.mode.toLowerCase()}`}>{ledger.mode === 'FAMILY' ? '家庭' : '个人'}</span></div>
           <label>账本名称<input maxLength={60} value={ledgerName} onChange={(event) => setLedgerName(event.target.value)} /></label>
@@ -770,6 +881,10 @@ function FamilyPanel({
         </section>}
         {ledger?.mode === 'FAMILY' && <section className="drawer-section">
           <h3>成员</h3>
+          {!members.some((member) => member.role === 'OWNER') && <div className="member-row ledger-owner-row">
+            <div className="member-identity"><span className="avatar">{Array.from(ledgerOwnerLabel(ledger))[0]?.toUpperCase()}</span><div><strong>{ledgerOwnerLabel(ledger)}</strong><small>账本所有者</small></div></div>
+            <span className="role-badge">所有者</span>
+          </div>}
           {loading ? <p className="muted">正在加载…</p> : members.map((member) => <div className="member-row" key={member.id}><div className="member-identity"><span className="avatar">{member.email.slice(0, 1).toUpperCase()}</span><div><strong>{member.displayName || member.email}</strong><small>{member.email}</small></div></div>{owner && member.role !== 'OWNER' ? <div className="member-actions"><select aria-label={`${member.email} 的权限`} value={member.role} onChange={(e) => void onRole(member.id, e.target.value as 'EDITOR' | 'VIEWER')}><option value="EDITOR">可编辑</option><option value="VIEWER">仅查看</option></select><button className="danger-link" onClick={() => void onRemove(member.id)}>移除</button></div> : <span className="role-badge">{member.role === 'OWNER' ? '所有者' : member.role === 'EDITOR' ? '可编辑' : '仅查看'}</span>}</div>)}
         </section>}
         {ledger && owner && <section className="drawer-section invite-form"><h3>邀请成员</h3>{ledger.mode === 'PERSONAL' && <p className="conversion-note">发送首个邀请会自动将此账本转换为家庭模式。</p>}<label>邮箱<input type="email" placeholder="name@example.com" value={email} onChange={(e) => setEmail(e.target.value)} /></label><label>权限<select value={role} onChange={(e) => setRole(e.target.value as 'EDITOR' | 'VIEWER')}><option value="EDITOR">可编辑</option><option value="VIEWER">仅查看</option></select></label><button className="primary wide" disabled={!email || loading} onClick={() => void onInvite(email, role).then(() => setEmail(''))}>发送邀请</button></section>}
@@ -796,7 +911,7 @@ function FamilyPanel({
           </div>}
         </section>}
       </aside>
-    </div>
+    </DialogBackdrop>
   )
 }
 
@@ -812,23 +927,27 @@ function mergeTransactions(previous: Transaction[], incoming: Transaction[]) {
   return [...merged.values()]
 }
 
-function Dashboard({
+export function Dashboard({
   account,
   displayName,
-  onDisplayNameChange,
+  profileState,
   privacySettings,
   onPrivacySettingsChange,
   onRefreshPrivacy,
-  onVerifyPasscode,
+  onUnlockSensitive,
+  onExtendSensitive,
 }: {
   account: AccountInfo
   displayName: string
-  onDisplayNameChange: (name: string) => void
+  profileState: ReturnType<typeof useAccountProfile>
   privacySettings: PrivacySettings
   onPrivacySettingsChange: (settings: PrivacySettingsUpdate) => Promise<void>
   onRefreshPrivacy: () => Promise<PrivacySettings>
-  onVerifyPasscode: (passcode: string) => Promise<void>
+  onUnlockSensitive: (passcode: string) => Promise<InventoryUnlockResult>
+  onExtendSensitive: (grant: InventoryGrant, version: number, minutes: 5 | 10, signal: AbortSignal) => Promise<InventoryUnlockResult>
 }) {
+  const { enabled: presenting, toggle: togglePresentation, warning: presentationWarning } = usePresentationMode()
+  const money = (amount: number) => presentationValue(currency.format(amount), presenting)
   const [ledgerData, setLedgerData] = useState<Record<string, LedgerData>>({})
   const [ledgerCategories, setLedgerCategories] = useState<Record<string, {
     items: LedgerCategory[]
@@ -840,7 +959,7 @@ function Dashboard({
   const ledgerCursors = useRef<Record<string, number>>({})
   const [ledgers, setLedgers] = useState<FamilyLedger[]>([])
   const [invitations, setInvitations] = useState<FamilyInvitation[]>([])
-  const [ledgerId, setLedgerId] = useState<string | null>(null)
+  const [ledgerId, setLedgerId] = useState<string | null>(() => loadSelectedLedgerId(account.homeAccountId))
   const [month, setMonth] = useState(monthValue)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -853,13 +972,22 @@ function Dashboard({
   const [privacySettingsOpen, setPrivacySettingsOpen] = useState(false)
   const [displayNameOpen, setDisplayNameOpen] = useState(false)
   const [passcodePromptOpen, setPasscodePromptOpen] = useState(false)
-  const [sensitiveVersion, setSensitiveVersion] = useState<number | null>(null)
-  const sensitiveVisible = sensitiveVersion === privacySettings.version
+  const [projectManagerOpen, setProjectManagerOpen] = useState(false)
+  const [projectFilter, setProjectFilter] = useState<{ ledgerId: string; projectId: string } | null>(null)
+  const [projectStatsAllLedgers, setProjectStatsAllLedgers] = useState(false)
+  const sensitive = useSensitiveDisplay(privacySettings)
+  const sensitiveVisible = sensitive.visible
+  const inventoryPeriod = useInventoryPeriod(sensitiveVisible)
+  const inventoryMonth = inventoryPeriod.month
+  const setInventoryMonth = inventoryPeriod.select
+  const inventoryConfigured = privacySettings.hasPasscode && privacySettings.requireForIncome
   const [checkingVisibility, setCheckingVisibility] = useState(false)
-  const sensitiveDeadline = useRef(0)
+  const [extendingPrivacy, setExtendingPrivacy] = useState(false)
+  const [extensionError, setExtensionError] = useState('')
   const [familyOpen, setFamilyOpen] = useState(false)
   const [createLedgerOpen, setCreateLedgerOpen] = useState(false)
   const [members, setMembers] = useState<FamilyMember[]>([])
+  const [membersLedgerId, setMembersLedgerId] = useState<string | null>(null)
   const selectedLedger = ledgers.find((item) => item.id === ledgerId) ?? null
   const selectedLedgerRef = useRef(ledgerId)
   useLayoutEffect(() => { selectedLedgerRef.current = ledgerId }, [ledgerId])
@@ -876,28 +1004,54 @@ function Dashboard({
   const categoriesError = currentCategories?.error ?? ''
   const transactionModalOpen = editing !== undefined
   const api = useMemo(() => new BookkeeperApi(apiConfig.baseUrl, () => getAccessToken(account), () => selectedLedger?.role), [account, selectedLedger?.role])
+  const projectState = useProjects(api, ledgerId)
+  const projectFilterId = projectFilter?.ledgerId === ledgerId ? projectFilter.projectId : null
+  const projectTransactions = useMemo(() => transactionsForProject(transactions, projectFilterId), [transactions, projectFilterId])
 
   const loadFamily = useCallback(async () => {
     const result = await api.getLedgers()
     setLedgers(result.ledgers)
     setInvitations(result.invitations)
-    setLedgerId((current) => current && result.ledgers.some((item) => item.id === current) ? current : result.ledgers[0]?.id ?? null)
+    setLedgerId((current) => resolveSelectedLedgerId(result.ledgers, current))
   }, [api])
+
+  useEffect(() => {
+    if (syncLedgerId) saveSelectedLedgerId(account.homeAccountId, syncLedgerId)
+  }, [account.homeAccountId, syncLedgerId])
 
   useEffect(() => {
     let active = true
-    api.getLedgers().then((result) => {
-      if (!active) return
-      setLedgers(result.ledgers)
-      setInvitations(result.invitations)
-      setLedgerId((current) => current && result.ledgers.some((item) => item.id === current) ? current : result.ledgers[0]?.id ?? null)
-    }).catch((reason) => {
-      if (active) setError(reason instanceof Error ? reason.message : '家庭账本加载失败')
-    })
-    return () => { active = false }
+    let pending: AbortController | null = null
+    const refresh = () => {
+      if (document.visibilityState === 'hidden' || pending) return
+      const controller = new AbortController()
+      pending = controller
+      api.getLedgers(controller.signal).then((result) => {
+        if (!active || controller.signal.aborted) return
+        setLedgers(result.ledgers)
+        setInvitations(result.invitations)
+        setLedgerId((current) => resolveSelectedLedgerId(result.ledgers, current))
+      }).catch((reason: unknown) => {
+        if (active && !controller.signal.aborted && !isAbortError(reason)) {
+          setError(reason instanceof Error ? reason.message : '家庭账本加载失败')
+        }
+      }).finally(() => { if (pending === controller) pending = null })
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 60_000)
+    window.addEventListener('focus', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      active = false
+      pending?.abort()
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
   }, [api])
 
   useEffect(() => {
+    if (!syncLedgerId) return
     let active = true
     const cursor = ledgerCursors.current[ledgerKey] ?? 0
     api.pull(syncLedgerId, cursor).then((result) => {
@@ -948,34 +1102,25 @@ function Dashboard({
   }, [])
 
   useEffect(() => {
-    if (!familyOpen || !ledgerId || selectedLedger?.mode !== 'FAMILY') return
-    api.getMembers(ledgerId).then(setMembers).catch((reason) => setError(reason instanceof Error ? reason.message : '成员加载失败'))
-  }, [api, familyOpen, ledgerId, selectedLedger?.mode])
+    if (!familyOpen || !ledgerId || selectedLedger?.mode !== 'FAMILY' || selectedLedger.role !== 'OWNER') return
+    let active = true
+    api.getMembers(ledgerId).then((next) => {
+      if (!active) return
+      setMembers(next)
+      setMembersLedgerId(ledgerId)
+    }).catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : '成员加载失败') })
+    return () => { active = false }
+  }, [api, familyOpen, ledgerId, selectedLedger?.mode, selectedLedger?.role])
 
-  const visible = useMemo(() => filterTransactionsByMonth(transactions, month), [transactions, month])
-  const monthlyExpenses = useMemo(() => calculateMonthlyExpenses(transactions), [transactions])
+  const visible = useMemo(() => filterTransactionsByMonth(projectTransactions, month), [projectTransactions, month])
+  const monthlyExpenses = useMemo(() => calculateMonthlyExpenses(projectTransactions), [projectTransactions])
   const summary = useMemo(() => calculateMonthSummary(visible), [visible])
   const groups = useMemo(() => groupTransactionsByDate(visible), [visible])
   const categoryTransactions = useMemo(
     () => visible.filter((item) => item.type === 'EXPENSE' && (item.categoryName || '未分类') === categoryDetail).sort(compareTransactionChronology),
     [categoryDetail, visible],
   )
-  const editable = Boolean(selectedLedger) && canEditLedger(selectedLedger?.role)
-
-  useEffect(() => {
-    if (!sensitiveVisible) return
-    const hideIfExpired = () => {
-      if (Date.now() >= sensitiveDeadline.current) setSensitiveVersion(null)
-    }
-    const timeout = window.setTimeout(hideIfExpired, Math.max(0, sensitiveDeadline.current - Date.now()))
-    window.addEventListener('focus', hideIfExpired)
-    document.addEventListener('visibilitychange', hideIfExpired)
-    return () => {
-      window.clearTimeout(timeout)
-      window.removeEventListener('focus', hideIfExpired)
-      document.removeEventListener('visibilitychange', hideIfExpired)
-    }
-  }, [sensitiveVisible])
+  const editable = Boolean(selectedLedger) && canEditLedger(selectedLedger?.role) && !presenting
 
   useEffect(() => {
     if (!accountMenuOpen) return
@@ -988,28 +1133,49 @@ function Dashboard({
     return () => document.removeEventListener('pointerdown', closeOnOutsideClick)
   }, [accountMenuOpen])
 
-  const revealSensitive = (version = privacySettings.version) => {
-    sensitiveDeadline.current = Date.now() + 5 * 60 * 1000
-    setSensitiveVersion(version)
-  }
-
-  const toggleSensitiveVisibility = async () => {
-    if (sensitiveVisible) {
-      setSensitiveVersion(null)
-      return
-    }
+  const requestSensitiveDisplay = async (forInventory = false) => {
+    inventoryPeriod.refresh()
     setCheckingVisibility(true)
     try {
       const latest = await onRefreshPrivacy()
+      if (forInventory && (!latest.hasPasscode || !latest.requireForIncome)) {
+        setPrivacySettingsOpen(true)
+        return
+      }
       if (latest.requireForIncome && latest.hasPasscode) {
         setPasscodePromptOpen(true)
       } else {
-        revealSensitive(latest.version)
+        sensitive.reveal(latest.version)
       }
     } catch (reason) {
       setError(privacyErrorMessage(reason))
     } finally {
       setCheckingVisibility(false)
+    }
+  }
+
+  const toggleSensitiveVisibility = () => {
+    if (sensitiveVisible) sensitive.hide()
+    else void requestSensitiveDisplay()
+  }
+
+  const changePresentation = () => {
+    if (!presenting) setEditing(undefined)
+    togglePresentation()
+  }
+
+  const extendPrivacy = async (minutes: 5 | 10) => {
+    if (extendingPrivacy) return
+    setExtendingPrivacy(true)
+    setExtensionError('')
+    try {
+      await sensitive.extend(minutes, onExtendSensitive)
+    } catch (reason) {
+      if (isAbortError(reason)) return
+      if (isInventoryLockError(reason)) sensitive.hide()
+      setExtensionError(privacyErrorMessage(reason))
+    } finally {
+      setExtendingPrivacy(false)
     }
   }
 
@@ -1038,6 +1204,7 @@ function Dashboard({
         status: 'CONFIRMED',
         aiConfidence: existing?.aiConfidence ?? null,
         deletedAt: null,
+        projectIds: draft.projectIds,
       }
       await api.push([item], syncLedgerId)
       const refreshed = await api.pull(syncLedgerId, currentLedgerData.cursor)
@@ -1060,6 +1227,22 @@ function Dashboard({
     }
   }
 
+  async function refreshAfterBatchSave() {
+    if (!ledgerId) throw new Error('请先选择账本')
+    const cursor = ledgerCursors.current[ledgerKey] ?? 0
+    const refreshed = await api.pull(ledgerId, cursor)
+    if (selectedLedgerRef.current !== ledgerId) throw new DOMException('账本已切换', 'AbortError')
+    ledgerCursors.current[ledgerKey] = refreshed.cursor
+    setLedgerData((current) => ({
+      ...current,
+      [ledgerKey]: {
+        transactions: cursor === 0 ? refreshed.transactions : mergeTransactions(current[ledgerKey]?.transactions ?? [], refreshed.transactions),
+        cursor: refreshed.cursor,
+        loading: false,
+      },
+    }))
+  }
+
   async function createCategory(input: CategoryDraft) {
     if (!ledgerId || !editable) throw new Error('你没有当前账本的分类编辑权限')
     setSaving(true)
@@ -1080,7 +1263,13 @@ function Dashboard({
   }
 
   async function refreshMembers() {
-    if (ledgerId) setMembers(await api.getMembers(ledgerId))
+    if (ledgerId && selectedLedger?.role === 'OWNER') {
+      const next = await api.getMembers(ledgerId)
+      if (selectedLedgerRef.current === ledgerId) {
+        setMembers(next)
+        setMembersLedgerId(ledgerId)
+      }
+    }
   }
 
   async function runFamilyAction(action: () => Promise<unknown>, refresh: 'members' | 'ledgers' = 'members') {
@@ -1130,8 +1319,18 @@ function Dashboard({
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand"><span className="brand-mark small">账</span><div><strong>AI Bookkeeper</strong><small>智能账本</small></div></div>
+        <div className="brand"><img className="brand-mark small" src={bookkeeperIcon} alt="" aria-hidden="true" /><div><strong>AI Bookkeeper</strong><small>智能账本</small></div></div>
         <div className="header-actions">
+          <div className="header-privacy-controls">
+            <button className="header-mode-button presentation-mode-button" aria-label={presenting ? '关闭展示模式' : '开启展示模式，隐藏所有金额'} aria-pressed={presenting} onClick={changePresentation} title="展示模式只隐藏视觉数值，不替代口令保护">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><rect x="3" y="3" width="18" height="14" rx="2" /><path d="M8 21h8M12 17v4M7 12V8m5 4V6m5 6V9" /></svg>
+              <span className="header-mode-label">展示模式</span><span className="header-mode-short">展示</span>
+            </button>
+            <button className="header-mode-button privacy-mode-button" aria-label={sensitiveVisible ? '锁定隐私，隐藏收入和盘点' : '解锁隐私，验证口令'} aria-pressed={!sensitiveVisible} disabled={checkingVisibility || !selectedLedger} onClick={() => sensitiveVisible ? sensitive.hide() : void requestSensitiveDisplay(true)} title={sensitiveVisible ? '已解锁收入、结余和月度盘点' : '口令保护收入、结余和月度盘点'}>
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><rect x="5" y="10" width="14" height="11" rx="2" /><path d={sensitiveVisible ? 'M8 10V6a4 4 0 0 1 7-2M12 14v3' : 'M8 10V6a4 4 0 0 1 8 0v4M12 14v3'} /></svg>
+              <span className="header-mode-label">{sensitiveVisible ? '隐私已解锁' : '隐私模式'}</span><span className="header-mode-short">隐私</span>
+            </button>
+          </div>
           <button className="ledger-button" disabled={saving} aria-label="切换账本" onClick={() => setLedgerDrawerOpen(true)}>
             <span>{selectedLedger?.mode === 'FAMILY' ? '家庭账本' : '个人账本'}</span>
             <strong>{selectedLedger?.name ?? '我的账本'} <i aria-hidden="true">›</i></strong>
@@ -1139,57 +1338,96 @@ function Dashboard({
           <div className="account-menu-wrap" ref={accountMenuRef}>
             <button className="account-button" aria-expanded={accountMenuOpen} aria-label="账户菜单" onClick={() => setAccountMenuOpen((open) => !open)}><span className="avatar">{displayName.slice(0, 1).toUpperCase()}</span><span className="account-name">{displayName}</span></button>
             {accountMenuOpen && <div className="account-popover">
-              <div className="account-summary"><strong>{displayName}</strong><small>{account.username}</small></div>
+              <AccountIdentitySummary displayName={displayName} email={account.username} cloudName={Boolean(profileState.profile?.displayName)} loading={profileState.loading} />
               <a href={GITHUB_URL} target="_blank" rel="noreferrer"><span aria-hidden="true">⌘</span><span><strong>GitHub 项目</strong><small>查看源码与版本</small></span></a>
               <a href={ANDROID_DOWNLOAD_URL}><span aria-hidden="true">↓</span><span><strong>下载 Android</strong><small>获取最新 APK</small></span></a>
-              <button className="account-menu-item" onClick={() => { setAccountMenuOpen(false); setDisplayNameOpen(true) }}><span aria-hidden="true">✎</span><span><strong>修改显示名称</strong><small>当前：{displayName}</small></span></button>
+              <button className="account-menu-item" disabled={!profileState.profile || profileState.loading || Boolean(profileState.error)} onClick={() => { setAccountMenuOpen(false); setDisplayNameOpen(true) }}><span aria-hidden="true">✎</span><span><strong>修改显示名称</strong><small>{profileState.loading ? '正在读取云端资料…' : `当前：${displayName}`}</small></span></button>
+              {profileState.error && <div className="field-error" role="alert">{profileState.error}<button className="small-button" onClick={() => void profileState.refresh().catch((reason: unknown) => { if (!isProfileAbort(reason)) setError(profileErrorMessage(reason)) })}>重试云端资料</button></div>}
               <button className="account-menu-item" onClick={() => { setAccountMenuOpen(false); setPrivacySettingsOpen(true) }}><span aria-hidden="true">●</span><span><strong>隐私口令</strong><small>{privacySettings.hasPasscode ? '已启用 · 跨设备同步' : '保护登录和收入'}</small></span></button>
+              <button className="account-menu-item" disabled={!ledgers.length} onClick={() => { setAccountMenuOpen(false); setProjectManagerOpen(true) }}><span aria-hidden="true">◇</span><span><strong>项目管理</strong><small>旅行、活动等共享统计标签</small></span></button>
               <button className="account-logout" onClick={() => void logout(account)}>退出登录</button>
             </div>}
           </div>
         </div>
       </header>
       <main className="content">
+        {presenting && <div className="presentation-banner" role="status"><strong>展示模式</strong><span>金额及股票数量已隐藏，可展示月份、成员、类别与渠道等统计维度；编辑操作暂不可用。</span></div>}
+        {presentationWarning && <div className="alert info" role="status">{presentationWarning}</div>}
         <section className="page-heading">
-          <div><p className="eyebrow">财务概览</p><h1>你好，{displayName}</h1><p>每一笔认真记录，都让未来更从容。</p></div>
-          <div className="heading-controls">
-            <button className="month-select" onClick={() => setMonthPickerOpen(true)}>
-              <span>月份</span><strong>{monthLabel(month)}</strong>
-            </button>
-            {editable && <button className="primary add-button" onClick={() => setEditing(null)}>＋ 记一笔</button>}
+          <div><p className="eyebrow">财务概览</p><h1>{displayName === DEFAULT_ACCOUNT_LABEL ? '你好' : `你好，${displayName}`}</h1><p>每一笔认真记录，都让未来更从容。</p></div>
+          <div className="heading-controls transaction-entry-actions" role="group" aria-label="账本操作">
+            <div className="month-navigation">
+              <button className="month-step" aria-label="上一个月" onClick={() => setMonth((current) => shiftMonth(current, -1))}>‹</button>
+              <button className="month-select" onClick={() => setMonthPickerOpen(true)}>
+                <span>月份</span><strong>{monthLabel(month)}</strong>
+              </button>
+              <button className="month-step" aria-label="下一个月" onClick={() => setMonth((current) => shiftMonth(current, 1))}>›</button>
+            </div>
+            {editable && selectedLedger && ledgerId && <>
+              <button className="primary add-button" onClick={() => setEditing(null)}>＋ 记一笔</button>
+              <Suspense fallback={<button className="secondary" disabled>图片记账</button>}><AiEntryLauncher
+                key={`${ledgerId}:${selectedLedger.role}`}
+                api={api} ledgerId={ledgerId} ledgerName={selectedLedger.name}
+                categories={categories} categoriesLoading={categoriesLoading} categoriesError={categoriesError}
+                projects={projectState.projects} projectsLoading={projectState.loading} projectsError={projectState.error} onRetryProjects={projectState.refresh}
+                onScopeLost={() => setError('图片记账已关闭：登录或 AI 权限已变化，请重新打开确认。')}
+                onCommitted={refreshAfterBatchSave}
+              /></Suspense>
+            </>}
+            <InventoryEntryLauncher
+              key={`${account.homeAccountId}:${ledgerId}:${selectedLedger?.role}`}
+              ledgerName={selectedLedger?.name ?? ''} disabled={!selectedLedger || !ledgerId}
+              configured={inventoryConfigured} unlocked={Boolean(sensitive.grant && ledgerId && selectedLedger)}
+              checkingAccess={checkingVisibility} onRequestAccess={() => void requestSensitiveDisplay(true)} onHide={sensitive.hide}
+            >
+              {sensitive.grant && ledgerId && selectedLedger && <Suspense fallback={<p className="inventory-note" role="status">正在打开受保护的盘点模块…</p>}><MonthlyInventory
+                key={`${account.homeAccountId}:${ledgerId}:${selectedLedger.role}:${sensitive.cycle}`}
+                api={api} ledgerId={ledgerId} month={inventoryMonth} onMonthChange={setInventoryMonth} grant={sensitive.grant}
+                sessionKey={sensitive.cycle}
+                expiresAt={sensitive.expiresAt} monotonicExpiresAt={sensitive.monotonicExpiresAt} currentDisplayName={displayName}
+                role={selectedLedger.role} onLocked={sensitive.hide}
+              /></Suspense>}
+            </InventoryEntryLauncher>
+            <button className="secondary" disabled={!ledgers.length} aria-haspopup="dialog" aria-expanded={projectManagerOpen}
+              onClick={() => setProjectManagerOpen(true)}>项目管理</button>
+            {editable && selectedLedger && ledgerId && <StatementImportEntry
+              key={`${account.homeAccountId}:${ledgerId}:${selectedLedger.role}`}
+              api={api} ledgerId={ledgerId} ledgerName={selectedLedger.name} categories={categories}
+              disabled={categoriesLoading || Boolean(categoriesError)} projects={projectState.projects}
+              projectsLoading={projectState.loading} projectsError={projectState.error} onRetryProjects={projectState.refresh}
+              canViewIncome={sensitiveVisible} onRequestSensitive={() => requestSensitiveDisplay()}
+              onCommitted={refreshAfterBatchSave}
+            />}
           </div>
         </section>
         {error && <div className="alert error" role="alert"><span>{error}</span><button onClick={() => setError('')}>×</button></div>}
+        {projectFilterId && <div className="alert info"><span>当前按项目筛选月份收支；原账目仍在原账本和原月份。</span><button onClick={() => setProjectFilter(null)}>显示全部账目</button></div>}
         {!editable && <div className="alert info">你在此账本中拥有仅查看权限，交易编辑和同步提交已关闭。</div>}
         <section className="summary-grid">
-          <article className="summary-card expense"><div><span>本月支出</span><strong>{currency.format(summary.expense)}</strong></div><span className="summary-icon">↗</span><small>{summary.count} 笔记录</small></article>
-          <article className="summary-card income"><div><span className="sensitive-title">本月收入<button className="visibility-button" disabled={checkingVisibility} aria-label={sensitiveVisible ? '隐藏收入和结余' : '显示收入和结余'} aria-pressed={sensitiveVisible} onClick={() => void toggleSensitiveVisibility()}>{sensitiveVisible ? '◉' : '⊘'}</button></span><strong className={!sensitiveVisible ? 'masked-value' : ''}>{sensitiveVisible ? currency.format(summary.income) : '••••••'}</strong></div><span className="summary-icon">↙</span><small>{sensitiveVisible ? '5 分钟后自动隐藏' : '点击眼睛临时展示'}</small></article>
-          <article className="summary-card balance"><div><span>本月结余</span><strong className={!sensitiveVisible ? 'masked-value' : ''}>{sensitiveVisible ? currency.format(summary.balance) : '••••••'}</strong></div><span className="summary-icon">≈</span><small>{sensitiveVisible ? '收入减去支出' : '已保护隐私'}</small></article>
+          <article className="summary-card expense"><div><span>本月支出</span><strong className={presenting ? 'masked-value' : ''}>{money(summary.expense)}</strong></div><span className="summary-icon">↗</span><small>{summary.count} 笔记录</small></article>
+          <article className="summary-card income"><div><span className="sensitive-title">本月收入<button className="visibility-button" disabled={checkingVisibility} aria-label={sensitiveVisible ? '隐藏收入、结余和月度盘点' : '显示收入和结余'} aria-pressed={sensitiveVisible} onClick={toggleSensitiveVisibility}>{sensitiveVisible ? '◉' : '⊘'}</button></span><strong className={!sensitiveVisible || presenting ? 'masked-value' : ''}>{sensitiveVisible ? money(summary.income) : MASKED_AMOUNT}</strong></div><span className="summary-icon">↙</span><small>{sensitiveVisible ? '到期前提醒，可延长 5 或 10 分钟' : '点击眼睛临时展示'}</small></article>
+          <article className="summary-card balance"><div><span>本月结余</span><strong className={!sensitiveVisible || presenting ? 'masked-value' : ''}>{sensitiveVisible ? money(summary.balance) : MASKED_AMOUNT}</strong></div><span className="summary-icon">≈</span><small>{sensitiveVisible ? '收入减去支出' : '已保护隐私'}</small></article>
         </section>
         <div className="dashboard-grid">
-          <button className="month-panel-button previous" aria-label="上一个月" onClick={() => setMonth((current) => shiftMonth(current, -1))}>‹</button>
-          <button className="month-panel-button next" aria-label="下一个月" onClick={() => setMonth((current) => shiftMonth(current, 1))}>›</button>
           <section className="panel transactions-panel">
             <div className="panel-header"><div><h2>收支明细</h2><p>{month.replace('-', ' 年 ')} 月</p></div>{loading && <span className="sync-status">同步中…</span>}</div>
             {!loading && groups.length === 0 && <div className="empty-state"><span>✦</span><h3>这个月还没有记录</h3><p>{editable ? '点击“记一笔”开始整理收支。' : '此账本本月暂无交易。'}</p></div>}
-            {groups.map((group) => <div className="date-group" key={group.dateKey}><div className="date-heading"><strong>{dateTitle.format(new Date(group.timestamp))}</strong><span>支出 {currency.format(group.expense)}</span></div>{group.transactions.map((item) => {
+            {groups.map((group) => <div className="date-group" key={group.dateKey}><div className="date-heading"><strong>{dateTitle.format(new Date(group.timestamp))}</strong><span>支出 {money(group.expense)}</span></div>{group.transactions.map((item) => {
               const incomeHidden = item.type === 'INCOME' && !sensitiveVisible
-              return <button className={`transaction-row${incomeHidden ? ' sensitive-hidden' : ''}`} key={item.syncId} disabled={!editable || incomeHidden} onClick={() => editable && setEditing(item)}><span className="category-dot" style={{ backgroundColor: item.categoryColor || '#7A8B85' }}>{categorySymbol(item)}</span><span className="transaction-info"><strong>{item.merchantName || item.categoryName || '未分类'}</strong><small>{item.categoryName || '其他'}{item.note ? ` · ${item.note}` : ''}</small></span><span className={`transaction-amount ${item.type.toLowerCase()}`}>{incomeHidden ? '••••••' : `${item.type === 'INCOME' ? '+' : '-'}${currency.format(item.amount)}`}</span></button>
+              return <button className={`transaction-row${incomeHidden ? ' sensitive-hidden' : ''}`} key={item.syncId} disabled={!editable || incomeHidden} onClick={() => editable && setEditing(item)}><span className="category-dot" style={{ backgroundColor: item.categoryColor || '#7A8B85' }}>{categorySymbol(item)}</span><span className="transaction-info"><strong>{item.merchantName || item.categoryName || '未分类'}</strong><small>{item.categoryName || '其他'}{item.note && !presenting ? ` · ${item.note}` : ''}</small>{selectedLedger?.mode === 'FAMILY' && <TransactionRecorderBadge transaction={item} />}{parseProjectIds(item.projectIds).length > 0 && <span className="transaction-project-tags">{parseProjectIds(item.projectIds).map((id) => <span key={id}>{projectState.projects.find((project) => project.projectId === id)?.name ?? '项目资料未加载'}</span>)}</span>}</span><span className={`transaction-amount ${item.type.toLowerCase()}`}>{incomeHidden ? MASKED_AMOUNT : `${item.type === 'INCOME' ? '+' : '-'}${money(item.amount)}`}</span></button>
             })}</div>)}
           </section>
           <aside className="panel statistics-panel">
             <div className="panel-header"><div><h2>支出分类</h2><p>本月消费构成</p></div><button className="small-button" disabled={!selectedLedger} onClick={() => setCategoriesOpen(true)}>管理分类</button></div>
-            <div className="donut-wrap"><div className="donut" style={{ '--expense': summary.expense ? '76%' : '0%' } as React.CSSProperties}><div><strong>{summary.categories.length}</strong><span>个分类</span></div></div></div>
-            <div className="category-list">{summary.categories.slice(0, 6).map((category, index) => <button className="category-stat" key={category.name} onClick={() => setCategoryDetail(category.name)}><span className={`stat-color color-${index % 6}`} /><span className="category-stat-main"><strong>{category.name}</strong><span className="progress"><i style={{ width: `${category.percentage}%` }} /></span></span><span className="category-stat-value"><strong>{currency.format(category.amount)}</strong><small>{category.percentage.toFixed(0)}% · 查看</small></span></button>)}</div>
-            {summary.categories.length === 0 && <p className="empty-small">暂无支出统计</p>}
-            <TwelveMonthTrend transactions={transactions} endMonth={month} />
+            <ExpenseCategoryChart categories={summary.categories} catalog={categories} transactions={visible} total={summary.expense} onSelect={setCategoryDetail} />
+            <TwelveMonthTrend transactions={projectTransactions} endMonth={month} sensitiveVisible={sensitiveVisible} />
           </aside>
         </div>
       </main>
       <button className="month-grid-launcher" aria-label="展开月份选择" onClick={() => setMonthPickerOpen(true)}>
         {Array.from({ length: 6 }, (_, index) => <i key={index} />)}
       </button>
-      {editing !== undefined && <TransactionModal key={ledgerKey} transaction={editing ?? undefined} categories={categories} categoriesLoading={categoriesLoading} categoriesError={categoriesError} ledgerName={selectedLedger?.name ?? ''} saving={saving} onClose={() => setEditing(undefined)} onSave={saveTransaction} onCreateCategory={createCategory} onRetryCategories={() => setCategoryRefresh((current) => current + 1)} />}
+      {editing !== undefined && !presenting && <TransactionModal key={ledgerKey} transaction={editing ?? undefined} categories={categories} categoriesLoading={categoriesLoading} categoriesError={categoriesError} ledgerName={selectedLedger?.name ?? ''} showRecordedBy={selectedLedger?.mode === 'FAMILY'} projects={projectState.projects} projectsLoading={projectState.loading} projectsError={projectState.error} onRetryProjects={projectState.refresh} saving={saving} onClose={() => setEditing(undefined)} onSave={saveTransaction} onCreateCategory={createCategory} onRetryCategories={() => setCategoryRefresh((current) => current + 1)} />}
       {categoriesOpen && selectedLedger && <CategoryManager key={ledgerKey} ledgerName={selectedLedger.name} categories={categories} loading={categoriesLoading} error={categoriesError} editable={editable} onClose={() => setCategoriesOpen(false)} onCreate={createCategory} onRetry={() => setCategoryRefresh((current) => current + 1)} />}
       {monthPickerOpen && <MonthPicker
         selectedMonth={month}
@@ -1204,6 +1442,7 @@ function Dashboard({
         categoryName={categoryDetail}
         transactions={categoryTransactions}
         editable={editable}
+        showRecordedBy={selectedLedger?.mode === 'FAMILY'}
         onClose={() => setCategoryDetail(null)}
         onEdit={(transaction) => {
           setCategoryDetail(null)
@@ -1231,13 +1470,37 @@ function Dashboard({
         }}
       />}
       {createLedgerOpen && <CreateLedgerModal saving={saving} onClose={() => setCreateLedgerOpen(false)} onCreate={createLedger} />}
-      {displayNameOpen && <DisplayNameModal currentName={displayName} loginName={account.name || account.username} onClose={() => setDisplayNameOpen(false)} onSave={onDisplayNameChange} />}
+      {displayNameOpen && profileState.profile && <DisplayNameModal currentName={displayName} currentVersion={profileState.profile.version} loginName={account.name || account.username} onClose={() => setDisplayNameOpen(false)} onSave={profileState.save} onRefresh={profileState.refresh} />}
       {privacySettingsOpen && <PrivacySettingsModal key={privacySettings.version} settings={privacySettings} onClose={() => setPrivacySettingsOpen(false)} onSave={onPrivacySettingsChange} />}
-      {passcodePromptOpen && <PasscodePrompt key={privacySettings.version} onVerify={onVerifyPasscode} title="展示收入与结余" description="验证账号隐私口令后，敏感金额将展示 5 分钟。" onCancel={() => setPasscodePromptOpen(false)} onSuccess={() => { setPasscodePromptOpen(false); revealSensitive() }} />}
+      {projectManagerOpen && <Suspense fallback={<LoadingDialog title="项目管理" subtitle={selectedLedger?.name} maxWidth={1000} onClose={() => setProjectManagerOpen(false)} />}><ProjectManagerDialog
+        api={api} ledgers={ledgers} initialLedgerId={ledgerId} onClose={() => setProjectManagerOpen(false)} onChanged={projectState.refresh}
+      >
+        <section className="project-overview" aria-labelledby="project-overview-title">
+          <h3 id="project-overview-title">项目筛选与统计</h3>
+          <p className="project-note">当前首页账本：{selectedLedger?.name ?? '未选择'}。选择项目会同时筛选首页收支，不改变原账目、分类或月份。</p>
+          <div className="project-dashboard-controls">
+            <label>项目筛选<select value={projectFilterId ?? ''} disabled={!ledgerId || projectState.loading} onChange={(event) => {
+              setProjectFilter(ledgerId && event.target.value ? { ledgerId, projectId: event.target.value } : null)
+            }}><option value="">全部账目（不按项目筛选）</option>{projectState.projects.map((project) =>
+              <option key={project.projectId} value={project.projectId}>{project.name}{project.active ? ' · 生效中' : ' · 历史/未启用'}</option>)}</select></label>
+            {projectState.loading && <span className="project-note" role="status">正在读取共享项目…</span>}
+            {projectFilterId && <label className="project-enabled"><input type="checkbox" checked={projectStatsAllLedgers} onChange={(event) => setProjectStatsAllLedgers(event.target.checked)} />项目统计合并我可访问的账本</label>}
+          </div>
+          {projectState.error && <p className="field-error" role="alert">{projectState.error}<button className="small-button" onClick={projectState.refresh}>重试</button></p>}
+          {!projectFilterId && <p className="project-note">{projectState.projects.some((project) => project.active)
+            ? `当前生效：${projectState.projects.filter((project) => project.active).map((project) => project.name).join('、')}。普通新增默认选中，可手动取消。`
+            : '没有正在生效的项目；可以新建项目，或选择历史项目统计。'}</p>}
+          {projectFilterId && ledgerId && <Suspense fallback={<p className="project-note">正在打开项目统计…</p>}><ProjectStatistics
+            key={`${account.homeAccountId}:${ledgerId}:${projectFilterId}`} api={api} projectId={projectFilterId}
+            ledgerId={projectStatsAllLedgers ? undefined : ledgerId} sensitiveVisible={sensitiveVisible} revision={currentLedgerData.cursor}
+          /></Suspense>}
+        </section>
+      </ProjectManagerDialog></Suspense>}
+      {passcodePromptOpen && <PasscodePrompt key={privacySettings.version} onVerify={onUnlockSensitive} title="展示收入与月度盘点" description="验证同一账号口令后，默认展示 5 分钟；到期前可延长 5 或 10 分钟。" onCancel={() => setPasscodePromptOpen(false)} onSuccess={(result) => { inventoryPeriod.refresh(); sensitive.reveal(result.version, result.grant); setPasscodePromptOpen(false) }} />}
       {familyOpen && <FamilyPanel
         key={`${selectedLedger?.id ?? 'none'}:${selectedLedger?.mode ?? 'PERSONAL'}`}
         ledger={selectedLedger}
-        members={members}
+        members={membersLedgerId === ledgerId && selectedLedger?.role === 'OWNER' ? members : []}
         invitations={invitations}
         loading={saving}
         onClose={() => setFamilyOpen(false)}
@@ -1253,20 +1516,25 @@ function Dashboard({
         onRole={(id, role) => runFamilyAction(() => api.updateMember(id, role, ledgerId))}
         onRemove={(id) => runFamilyAction(() => api.removeMember(id, ledgerId))}
       />}
+      {sensitive.warning && <PrivacyExpiryDialog seconds={sensitive.remainingSeconds} busy={extendingPrivacy} error={extensionError} onExtend={(minutes) => void extendPrivacy(minutes)} onHide={sensitive.hide} />}
     </div>
   )
 }
 
-function AccountDashboard({ account }: { account: AccountInfo }) {
+export function AccountDashboard({ account }: { account: AccountInfo }) {
+  return <PresentationProvider><AccountWorkspace account={account} /></PresentationProvider>
+}
+
+function AccountWorkspace({ account }: { account: AccountInfo }) {
   const [privacySettings, setPrivacySettings] = useState<PrivacySettings | null>(null)
   const settingsRef = useRef<PrivacySettings | null>(null)
   const [privacyError, setPrivacyError] = useState('')
   const [unlockedVersion, setUnlockedVersion] = useState<number | null>(null)
-  const [displayNameOverride, setDisplayNameOverride] = useState<string | null>(() => loadDisplayName(account.homeAccountId))
   const active = useRef(true)
   const requestSequence = useRef(0)
   const privacyRequest = useRef<Promise<PrivacySettings> | null>(null)
   const api = useMemo(() => new BookkeeperApi(apiConfig.baseUrl, () => getAccessToken(account)), [account])
+  const profileState = useAccountProfile(api, account.homeAccountId)
 
   const reportPrivacyError = useCallback((reason: unknown) => {
     if (active.current) setPrivacyError(privacyErrorMessage(reason))
@@ -1339,6 +1607,35 @@ function AccountDashboard({ account }: { account: AccountInfo }) {
     }
   }
 
+  const unlockSensitive = async (passcode: string) => {
+    const current = settingsRef.current
+    if (!current) throw new Error('请先读取账号隐私设置')
+    try {
+      const result = await api.unlockInventory(passcode, current.version)
+      if (!active.current || settingsRef.current?.version !== result.version) {
+        throw new Error('账号隐私设置已变化，请重新验证')
+      }
+      return result
+    } catch (reason) {
+      if (reason instanceof ApiError && [409, 412].includes(reason.status)) await refreshPrivacy()
+      throw reason
+    }
+  }
+
+  const extendSensitive = async (grant: InventoryGrant, version: number, minutes: 5 | 10, signal: AbortSignal) => {
+    if (!active.current || settingsRef.current?.version !== version) throw new DOMException('账号隐私设置已变化', 'AbortError')
+    try {
+      const result = await api.extendInventory(grant.token, version, minutes, signal)
+      if (!active.current || settingsRef.current?.version !== result.version) {
+        throw new DOMException('账号隐私设置已变化', 'AbortError')
+      }
+      return result
+    } catch (reason) {
+      if (reason instanceof ApiError && [409, 412].includes(reason.status)) await refreshPrivacy()
+      throw reason
+    }
+  }
+
   if (!privacySettings || privacyError) {
     return <main className="login-page"><section className="passcode-card">
       <div className="privacy-shield" aria-hidden="true">●</div>
@@ -1361,33 +1658,27 @@ function AccountDashboard({ account }: { account: AccountInfo }) {
   }
   return <Dashboard
     account={account}
-    displayName={displayNameOverride ?? (account.name || account.username)}
-    onDisplayNameChange={(next) => {
-      setDisplayNameOverride(saveDisplayName(account.homeAccountId, next))
-    }}
+    displayName={accountDisplayLabel(profileState.profile, account.name, account.username)}
+    profileState={profileState}
     privacySettings={privacySettings}
     onPrivacySettingsChange={savePrivacySettings}
     onRefreshPrivacy={refreshPrivacy}
-    onVerifyPasscode={verifyPasscode}
+    onUnlockSensitive={unlockSensitive}
+    onExtendSensitive={extendSensitive}
   />
 }
 
 export default function App() {
-  const [account, setAccount] = useState<AccountInfo | null>(() => msalInstance?.getActiveAccount() ?? msalInstance?.getAllAccounts()[0] ?? null)
-
-  useEffect(() => {
-    if (!msalInstance) return
-    const instance = msalInstance
-    const callback = instance.addEventCallback((event) => {
-      if (event.eventType.includes('LOGIN_SUCCESS') || event.eventType.includes('ACQUIRE_TOKEN_SUCCESS')) {
-        const next = instance.getActiveAccount() ?? instance.getAllAccounts()[0]
-        if (next) setAccount((current) => current?.homeAccountId === next.homeAccountId ? current : next)
-      }
-      if (event.eventType.includes('LOGOUT_SUCCESS')) setAccount(null)
-    })
-    return () => { if (callback) instance.removeEventCallback(callback) }
-  }, [])
-
-  if (!account) return <LoginScreen error={configError || undefined} />
+  const auth = useSyncExternalStore(subscribeAuth, getAuthSnapshot, getAuthSnapshot)
+  const account = auth.account
+  if (configError) return <LoginScreen error={configError} rememberDevice={auth.rememberDevice} />
+  if (auth.phase !== 'ready') return <AuthRecoveryScreen
+    phase={auth.phase} message={auth.message}
+    canContinue={Boolean(account) || auth.phase === 'needs-interaction'}
+    onContinue={() => account ? reauthenticate(account) : login(auth.rememberDevice)}
+    onRetry={retryAuthentication}
+    onLogout={account ? () => logout(account) : undefined}
+  />
+  if (!account) return <LoginScreen rememberDevice={auth.rememberDevice} onLogin={login} onRetry={retryAuthentication} />
   return <AccountDashboard key={account.homeAccountId} account={account} />
 }

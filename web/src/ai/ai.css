@@ -1,0 +1,50 @@
+.ai-entry-button { white-space: nowrap; }
+.ai-entry-error, .ai-entry-loading { flex: 1 0 100%; max-width: 340px; font-size: 12px; line-height: 1.6; }
+.transaction-entry-actions .ai-entry-error, .transaction-entry-actions .ai-entry-loading { grid-column: 1 / -1; }
+.ai-entry-error { color: var(--danger); }
+.ai-access-dialog { max-width: 560px; }
+.ai-access-dialog p { margin: 12px 0; line-height: 1.8; }
+.ai-access-identifiers { display: grid; gap: 5px; padding: 12px; border-radius: 10px; background: var(--cream); }
+.ai-access-identifiers dt { color: var(--muted); font-size: 11px; }
+.ai-access-identifiers dd { margin: 0 0 7px; font-size: 12px; overflow-wrap: anywhere; user-select: all; }
+.ai-ocr-dialog { width: min(980px, 100%); }
+.ai-image-actions, .ai-review-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 12px 0; }
+.ai-file-choice { position: relative; display: inline-flex; align-items: center; justify-content: center; overflow: hidden; cursor: pointer; }
+.ai-file-choice input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+.ai-file-choice:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+.ai-image-preview { margin: 12px 0; padding: 10px; background: var(--cream); border-radius: 10px; }
+.ai-image-preview summary { cursor: pointer; min-height: 32px; }
+.ai-image-preview img { display: block; max-width: 100%; max-height: 280px; object-fit: contain; margin: 8px auto; }
+.ai-progress-panel { margin: 14px 0; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--cream); }
+.ai-progress-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding: 0; margin: 0 0 12px; list-style: none; }
+.ai-progress-steps li { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
+.ai-progress-steps li > span { display: grid; place-items: center; width: 23px; height: 23px; flex: none; border-radius: 50%; background: var(--surface-muted); }
+.ai-progress-steps .done { color: var(--green); }
+.ai-progress-steps .done > span { background: var(--green-soft); }
+.ai-progress-steps .current { color: var(--primary-dark); font-weight: 700; }
+.ai-progress-steps .current > span { background: var(--primary-soft); }
+.ai-progress-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 12px; font-size: 12px; }
+.ai-wait-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ai-progress-panel progress { display: block; width: 100%; height: 12px; margin-top: 10px; accent-color: var(--primary); }
+.ai-transfer-detail { margin-top: 7px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ai-progress-panel.has-error { border-color: var(--danger); }
+.ai-retry-consent { display: flex; align-items: start; gap: 8px; font-size: 12px; color: var(--muted); line-height: 1.7; margin: 12px 0; }
+.ai-review-list { display: grid; gap: 12px; }
+.ai-review-row { padding: 14px; border: 1px solid var(--line); border-radius: 12px; }
+.ai-review-row header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; }
+.ai-review-row header > label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.ai-review-row header > span { margin-left: auto; color: var(--muted); font-size: 11px; }
+.ai-review-row.saved { border-color: #bac2a9; background: var(--green-soft); }
+.ai-review-row.conflict, .ai-review-row.unknown { border-color: #e3b788; background: #fff7e8; }
+.ai-review-row .field-error { margin-top: 8px; }
+.ai-selected-total { margin-right: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.ai-clear-hint { display: block; margin-top: 3px; font-size: 11px; }
+.photo-row-projects { margin-top: 10px; font-size: 12px; }
+.photo-row-projects > summary { cursor: pointer; min-height: 32px; color: var(--green); }
+.photo-row-projects .project-selector { margin-top: 6px; }
+@media (max-width: 640px) {
+  .ai-review-row { padding: 11px; }
+  .ai-selected-total { grid-column: 1 / -1; margin-right: 0; }
+  .ai-image-actions .primary { flex: 1 0 100%; }
+  .ai-progress-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

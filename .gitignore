@@ -8,6 +8,7 @@ dist/
 .idea/
 *.iml
 local.properties
+local.settings.json
 *.apk
 *.aab
 captures/
