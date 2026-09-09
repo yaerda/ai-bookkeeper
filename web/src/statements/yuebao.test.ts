@@ -21,17 +21,45 @@ function file(rows: string[][]) {
 }
 
 describe('Alipay yield normalization', () => {
-  it.each(['余额宝收益发放', '余额宝-收益发放', '余额宝 - 收益发放'])('defaults successful %s to income and investment without the nonfinancial warning', async (description) => {
+  it.each([
+    '余额宝收益发放', '余额宝-收益发放', '余额宝 - 收益发放', '余额宝收益',
+    '余额宝-2026.09.08-收益发放', '余额宝-2026-09-08-收益发放',
+    '余额宝-20260908-收益发放', '余额宝收益发放（2026年9月8日）',
+    '2026/09/18 余额宝收益', '余额宝收益到账', '余额宝发放收益',
+    '余\u200b额宝-收益发放',
+  ])('defaults successful %s to income and investment without the nonfinancial warning', async (description) => {
     const parsed = await parseStatementFile(file([source(description)]), ledgerId)
     expect(parsed.rows[0]).toMatchObject({ direction: 'NON_FINANCIAL', transactionType: 'INCOME', incomeRule: 'YUEBAO_YIELD', sourceCategory: '其他' })
     expect(parsed.rows[0].anomalies.some((item) => item.code === 'NON_FINANCIAL_DIRECTION')).toBe(false)
     expect(parsed.rows[0].syncId).toBe(await deterministicUuid(`id:ALIPAY|${ledgerId}|yield-1|1`))
     const rows = materializeReviewRows(parsed, categories, [], {})
-    expect(rows[0]).toMatchObject({ type: 'INCOME', categoryId: 2, selected: true, projectIds: [] })
+    expect(rows[0]).toMatchObject({ type: 'INCOME', categoryId: 2, selected: true, requiresReview: false, projectIds: [] })
+    expect(rows[0].anomalies.some((item) => item.code === 'TYPE_REQUIRES_REVIEW')).toBe(false)
     expect(freezeSelection(rows, categories).transactions[0]).toMatchObject({
       type: 'INCOME', amount: 0.23, categoryId: 2, categoryName: '理财', categoryIcon: 'ic_investment',
       date: Date.UTC(2026, 8, 8, 0, 30, 45), projectIds: [],
     })
+  })
+
+  it.each([
+    { description: '收益发放', category: '投资理财', merchant: '余额宝' },
+    { description: '2026-09-08 收益', category: '余额宝', merchant: '示例基金' },
+    { description: '', category: '余额宝收益', merchant: '示例基金' },
+    { description: '/', category: '投资理财', merchant: '余额宝收益发放' },
+  ])('uses explicit yield evidence from source fields: $description / $merchant / $category', async ({ description, category, merchant }) => {
+    const input = source(description)
+    input[1] = category
+    input[2] = merchant
+    const parsed = await parseStatementFile(file([input]), ledgerId)
+    expect(materializeReviewRows(parsed, categories, [], {})[0])
+      .toMatchObject({ type: 'INCOME', categoryId: 2, requiresReview: false, selected: true })
+    expect(parsed.rows[0]).toMatchObject({ description: description === '' ? null : description, merchantName: merchant, sourceCategory: category, direction: 'NON_FINANCIAL' })
+  })
+
+  it.each(['发放成功', '收益发放成功', '已发放', '已到账'])('accepts explicit completed yield status %s without suppressing other risks', async (status) => {
+    const parsed = await parseStatementFile(file([source('余额宝收益', '不计收支', status)]), ledgerId)
+    expect(materializeReviewRows(parsed, categories, [], {})[0])
+      .toMatchObject({ type: 'INCOME', categoryId: 2, requiresReview: false, selected: true })
   })
 
   it('does not reclassify other income sharing the same source category or ignore manual category choices', async () => {
@@ -45,11 +73,27 @@ describe('Alipay yield normalization', () => {
     expect(manual[0].categoryId).toBe(1)
   })
 
-  it.each(['余额宝转入', '余额宝-转出', '余额宝赎回', '余额宝购买', '余额宝收益发放退款', '收到余额宝收益发放后转出'])('does not treat %s as a yield payout', async (description) => {
+  it.each([
+    '余额宝转入', '余额宝-转出', '余额宝赎回', '余额宝购买', '余额宝收益发放退款', '收到余额宝收益发放后转出',
+    '余额宝收益转出', '余额宝收益率', '余额宝预计收益', '余额宝累计收益',
+    '余额宝收益查询', '余额宝收益发放服务费', '余额宝20261340收益发放',
+  ])('does not treat %s as a yield payout', async (description) => {
     const parsed = await parseStatementFile(file([source(description)]), ledgerId)
     expect(parsed.rows[0].incomeRule).toBeUndefined()
     expect(parsed.rows[0].anomalies.some((item) => item.code === 'NON_FINANCIAL_DIRECTION')).toBe(true)
     expect(materializeReviewRows(parsed, categories, [], {})[0].selected).toBe(false)
+  })
+
+  it('does not infer a yield from the payment method or an unrelated label in another source field', async () => {
+    for (const input of [
+      source('收益发放'),
+      Object.assign(source('余额宝转出'), { 1: '余额宝收益', 2: '余额宝收益发放' }),
+      Object.assign(source('购买商品'), { 1: '余额宝收益' }),
+    ]) {
+      const parsed = await parseStatementFile(file([input]), ledgerId)
+      expect(parsed.rows[0].incomeRule).toBeUndefined()
+      expect(materializeReviewRows(parsed, categories, [], {})[0].selected).toBe(false)
+    }
   })
 
   it.each(['交易关闭', '退款成功', '处理中', ''])('does not exempt an unsuccessful or refunded payout (%s)', async (status) => {

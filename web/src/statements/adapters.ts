@@ -6,6 +6,7 @@ import { deterministicUuid, sha256Hex } from './hash'
 import { parseXlsxRows } from './xlsx'
 import type { ParsedStatementFile, StatementAnomaly, StatementDirection, StatementProvider, StatementSourceRow } from './types'
 import { joinSafeNote, nonBlank } from './text'
+import { isSettledYuebaoYield, isYuebaoYield } from './yuebao'
 
 const alipayHeaders = ['交易时间', '交易分类', '交易对方', '对方账号', '商品说明', '收/支', '金额', '收/付款方式', '交易状态', '交易订单号', '商家订单号', '备注'] as const
 const wechatHeaders = ['交易时间', '交易类型', '交易对方', '商品', '收/支', '金额(元)', '支付方式', '当前状态', '交易单号', '商户单号', '备注'] as const
@@ -107,11 +108,13 @@ async function parseAlipay(bytes: Uint8Array, fileName: string, ledgerId: string
     if (amount.anomaly) anomalies.push(amount.anomaly)
     const status = (row[8] ?? '').trim()
     const description = nonBlank(row[4])
-    const yieldDescription = /^余额宝[\s\-‐‑‒–—:：]*收益发放$/u.test(description?.normalize('NFKC') ?? '')
-    const incomeRule = direction !== 'EXPENSE' && alipaySettled.has(status) && yieldDescription
+    const sourceCategory = nonBlank(row[1]) ?? '未提供'
+    const merchantName = nonBlank(row[2])
+    const yieldDescription = isYuebaoYield({ description, sourceCategory, merchantName })
+    const incomeRule = direction !== 'EXPENSE' && isSettledYuebaoYield(status) && yieldDescription
       ? 'YUEBAO_YIELD' as const : undefined
     if (yieldDescription && direction === 'EXPENSE') anomalies.push({
-      code: 'TYPE_REQUIRES_REVIEW', severity: 'review', message: '商品说明为余额宝收益发放，但源收支标记为支出，请人工核对。',
+      code: 'TYPE_REQUIRES_REVIEW', severity: 'review', message: '记录标记为余额宝收益，但源收支标记为支出，请人工核对。',
     })
     if (direction === 'NON_FINANCIAL' && !incomeRule) anomalies.push({
       code: 'NON_FINANCIAL_DIRECTION', severity: 'review', message: '支付宝此行标记为“不计收支”；仅在核对退款关系后才应决定是否导入。',
@@ -119,7 +122,7 @@ async function parseAlipay(bytes: Uint8Array, fileName: string, ledgerId: string
     else if (direction === 'EXPENSE' && status === '交易关闭') anomalies.push({
       code: 'UNSETTLED_STATUS', severity: 'excluded', message: '支付宝源账单状态为“交易关闭”，默认不作为普通支出导入。',
     })
-    else if (!alipaySettled.has(status)) anomalies.push({
+    else if (!alipaySettled.has(status) && !incomeRule) anomalies.push({
       code: 'UNSETTLED_STATUS', severity: 'review', message: '该状态不是已结算成功交易，默认不直接当作普通收支导入。',
     })
     parsed.push({
@@ -127,8 +130,8 @@ async function parseAlipay(bytes: Uint8Array, fileName: string, ledgerId: string
       provider: 'ALIPAY',
       rowNumber: rowIndex + 1,
       ...timestamp,
-      sourceCategory: nonBlank(row[1]) ?? '未提供',
-      merchantName: nonBlank(row[2]),
+      sourceCategory,
+      merchantName,
       accountRef: nonBlank(row[3]),
       description,
       noteText: nonBlank(row[11]),
