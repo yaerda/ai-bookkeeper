@@ -10,6 +10,7 @@ import { getConfig, type Config } from "../shared/config.js";
 import { HttpRequestError, readJsonBody, readQuery } from "../shared/httpRequest.js";
 import { pushRequestSchema } from "../shared/models.js";
 import { pushTransactions } from "../shared/syncService.js";
+import { TransactionCurrencyClientError } from "../shared/transactionCurrency.js";
 import { LedgerAccessDeniedError } from "../shared/ledgerAccess.js";
 import {
   pushBodyLimitBytes,
@@ -70,6 +71,9 @@ export function createSyncPushHandler(dependencies: SyncPushDependencies) {
       }
       if (error instanceof HttpRequestError) {
         return { status: error.status, jsonBody: { error: error.code } };
+      }
+      if (error instanceof TransactionCurrencyClientError) {
+        return { status: 400, jsonBody: { error: "currency_client_update_required", message: error.message } };
       }
       if (error instanceof ZodError || error instanceof SyntaxError || error instanceof ProjectValidationError) {
         return { status: 400, jsonBody: { error: "invalid_request" } };

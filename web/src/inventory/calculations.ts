@@ -1,12 +1,14 @@
-import { convertInventoryMinor, inventoryMinorUnits } from './money'
+import { convertInventoryMinor, inventoryBalanceMinor, inventoryMinorUnits } from './money'
+import { INVENTORY_CURRENCIES } from './types'
 import type {
   InsurancePlan, InventoryAssetClass, InventoryChannel, InventoryCurrency,
-  InventoryDisplayCurrency, InventoryEntry, InventoryFxRates, InventoryGrouping, InventoryPerson,
+  InventoryDisplayCurrency, InventoryEntry, InventoryFxRates, InventoryGrouping, InventoryLendingDirection, InventoryPerson,
 } from './types'
 
 export const assetClassLabels: Record<InventoryAssetClass, string> = {
-  DEPOSIT: '存款／现金', WEALTH: '理财', INVESTMENT: '投资／保险',
+  DEPOSIT: '存款／现金', WEALTH: '理财', INVESTMENT: '投资／保险', LENDING: '拆借',
 }
+export const lendingDirectionLabels: Record<InventoryLendingDirection, string> = { BORROWED: '收储', LENT: '出借' }
 export const channelLabels: Record<InventoryChannel, string> = {
   WECHAT: '微信', ALIPAY: '支付宝', BANK: '银行／银行卡', BROKER: '券商',
   INSURANCE: '保险', OTHER: '其他渠道',
@@ -15,10 +17,15 @@ export const currencyLabels: Record<InventoryCurrency, string> = { CNY: '人民�
 export const channelSuggestions: Record<InventoryChannel, string[]> = {
   WECHAT: ['微信钱包', '零钱通'],
   ALIPAY: ['支付宝余额', '余额宝'],
-  BANK: ['工商银行', '农业银行', '中国银行', '建设银行', '交通银行', '招商银行', '浙商银行', '邮储银行'],
+  BANK: [],
   BROKER: ['A股账户', '美股账户', '大摩 / Morgan Stanley', 'ESPP'],
   INSURANCE: ['分红险', '年金险', '其他保单'],
   OTHER: [],
+}
+
+export function inventoryBankNames(entries: readonly Pick<InventoryEntry, 'channelType' | 'channelName'>[]) {
+  return [...new Set(entries.filter((entry) => entry.channelType === 'BANK').map((entry) => entry.channelName))]
+    .sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }))
 }
 
 export function isInventoryMonth(value: string) {
@@ -54,6 +61,19 @@ export interface InventoryGroup {
   totals: Partial<Record<InventoryCurrency, bigint>>
 }
 
+export function summarizeInventoryGroups(groups: readonly InventoryGroup[]): InventoryGroup {
+  const summary: InventoryGroup = { key: 'TOTAL', label: '当前筛选资产合计', count: 0, unvalued: 0, totals: {} }
+  for (const group of groups) {
+    summary.count += group.count
+    summary.unvalued += group.unvalued
+    for (const currency of INVENTORY_CURRENCIES) {
+      const amount = group.totals[currency]
+      if (amount !== undefined) summary.totals[currency] = (summary.totals[currency] ?? 0n) + amount
+    }
+  }
+  return summary
+}
+
 export function inventoryChannelKey(entry: Pick<InventoryEntry, 'channelType' | 'channelName'>) {
   return `${entry.channelType}:${entry.channelName}`
 }
@@ -79,7 +99,7 @@ export function inventoryGroups(
       group.unvalued++
     } else {
       const currency = displayCurrency === 'ORIGINAL' ? entry.currency : displayCurrency
-      const amount = convertInventoryMinor(inventoryMinorUnits(entry.balance), entry.currency, currency, rates)
+      const amount = convertInventoryMinor(inventoryBalanceMinor(entry.balance, entry.lendingDirection), entry.currency, currency, rates)
       group.totals[currency] = (group.totals[currency] ?? 0n) + amount
     }
     groups.set(key, group)

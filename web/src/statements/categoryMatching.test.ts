@@ -19,8 +19,8 @@ function source(index: number, sourceCategory: string, type: TransactionType | n
     syncId: `sync-${index}`, anomalies: [],
   }
 }
-function statement(rows: StatementSourceRow[]): ParsedStatementFile {
-  return { provider: 'ALIPAY', fileName: 'synthetic.csv', fileFingerprint: 'fixture', timeZone: 'Asia/Shanghai', warnings: [], rows }
+function statement(rows: StatementSourceRow[], provider: ParsedStatementFile['provider'] = 'ALIPAY'): ParsedStatementFile {
+  return { provider, fileName: provider === 'WECHAT' ? 'synthetic.xlsx' : 'synthetic.csv', fileFingerprint: 'fixture', timeZone: 'Asia/Shanghai', warnings: [], rows }
 }
 
 describe('distinct statement category matching', () => {
@@ -78,6 +78,52 @@ describe('distinct statement category matching', () => {
     const parsed = statement([{ ...source(1, '餐饮美食'), provider: 'WECHAT' }, { ...source(2, '餐饮'), provider: 'WECHAT' }])
     const rows = materializeReviewRows(parsed, catalog, [], {})
     expect(rows.map((row) => row.categoryId)).toEqual([null, 1])
+  })
+
+  it('maps WeChat red-packet income to the existing income red-packet category', () => {
+    const parsed = statement([
+      { ...source(1, '微信红包', 'INCOME'), provider: 'WECHAT' },
+      { ...source(2, '微信 红包', 'INCOME'), provider: 'WECHAT' },
+    ], 'WECHAT')
+    const fullCatalog = [...catalog, category(30, '红包', 'INCOME'), category(31, '红包'), category(32, '微信红包', 'INCOME')]
+    expect(matchStatementCategories(parsed, fullCatalog)).toEqual([
+      expect.objectContaining({ type: 'INCOME', categoryId: 30, reason: 'alias', rowCount: 2 }),
+    ])
+    const rows = materializeReviewRows(parsed, fullCatalog, [], {})
+    expect(rows.map((row) => row.categoryId)).toEqual([30, 30])
+    expect(rows.every((row) => row.selected && !row.requiresReview)).toBe(true)
+    expect(freezeSelection(rows, fullCatalog).transactions.every((item) => item.type === 'INCOME' && item.categoryName === '红包')).toBe(true)
+  })
+
+  it('does not turn WeChat red-packet expenses or other income into red-packet income', () => {
+    const parsed = statement([
+      { ...source(1, '微信红包', 'EXPENSE'), provider: 'WECHAT' },
+      { ...source(2, '转账', 'INCOME'), provider: 'WECHAT' },
+    ], 'WECHAT')
+    const fullCatalog = [category(30, '红包', 'INCOME'), category(31, '红包')]
+    expect(matchStatementCategories(parsed, fullCatalog).every((match) => match.categoryId === null)).toBe(true)
+  })
+
+  it('keeps missing or ambiguous WeChat income red-packet categories for review', () => {
+    const parsed = statement([{ ...source(1, '微信红包', 'INCOME'), provider: 'WECHAT' }], 'WECHAT')
+    expect(matchStatementCategories(parsed, [category(31, '红包'), category(32, '微信红包', 'INCOME')])[0])
+      .toMatchObject({ categoryId: null, reason: 'unmatched' })
+    expect(matchStatementCategories(parsed, [category(30, '红包', 'INCOME'), category(33, '红 包', 'INCOME')])[0])
+      .toMatchObject({ categoryId: null, reason: 'ambiguous' })
+  })
+
+  it('preserves manual WeChat red-packet mappings, cleared choices and row opt-outs', () => {
+    const parsed = statement([{ ...source(1, '微信红包', 'INCOME'), provider: 'WECHAT' }], 'WECHAT')
+    const fullCatalog = [category(30, '红包', 'INCOME'), category(33, '其他', 'INCOME')]
+    const key = matchStatementCategories(parsed, fullCatalog)[0].key
+    expect(matchStatementCategories(parsed, fullCatalog, new Map([[key, 33]]))[0])
+      .toMatchObject({ categoryId: 33, reason: 'manual' })
+    expect(matchStatementCategories(parsed, fullCatalog, new Map([[key, null]]))[0])
+      .toMatchObject({ categoryId: null, reason: 'manual' })
+    const rows = materializeReviewRows(parsed, fullCatalog, [], {
+      [parsed.rows[0].rowId]: { categoryId: 33, categoryTouched: true, selectionMode: 'exclude' },
+    })
+    expect(rows[0]).toMatchObject({ categoryId: 33, selected: false })
   })
 
   it('applies a group choice to every untouched row but preserves manual edits, opt-outs and frozen payloads', () => {

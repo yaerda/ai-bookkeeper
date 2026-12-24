@@ -46,8 +46,10 @@ interface EntryRow {
   channel_type: InventoryEntryDraft["channelType"];
   channel_name: string;
   asset_class: InventoryEntryDraft["assetClass"];
+  lending_direction: InventoryEntry["lendingDirection"];
   currency: InventoryEntryDraft["currency"];
   balance: string | null;
+  note: string | null;
   premium_start_year: number | null;
   premium_years: number | null;
   premium_month: number | null;
@@ -74,7 +76,7 @@ interface EntryRow {
 
 const entryColumns = `entry_id, to_char(month, 'YYYY-MM') as source_month,
   revision::text, person_user_id, person_profile_id, name, channel_type, channel_name,
-  asset_class, currency, balance::text, premium_start_year, premium_years, premium_month,
+  asset_class, lending_direction, currency, balance::text, note, premium_start_year, premium_years, premium_month,
   annual_premium::text, benefit_start_year, benefit_years, benefit_month,
   annual_benefit::text, removed, updated_at, stock_market, stock_symbol,
   stock_shares::text, stock_unit_price::text, to_char(stock_quote_month, 'YYYY-MM') as stock_quote_month,
@@ -144,8 +146,10 @@ function entryFor(row: EntryRow, month: string): InventoryEntry {
     channelType: row.channel_type,
     channelName: row.channel_name,
     assetClass: row.asset_class,
+    lendingDirection: row.lending_direction,
     currency: row.currency,
     balance: row.balance,
+    note: row.note,
     position: row.stock_market === null ? null : {
       market: row.stock_market, symbol: row.stock_symbol!, shares: stockSharesSchema.parse(row.stock_shares),
       quote: {
@@ -327,7 +331,10 @@ async function writeSnapshot(
   ledgerId: string,
   id: string,
   month: string,
-  draft: Omit<InventoryEntryDraft, "position"> & { position?: StockPosition | null },
+  draft: Omit<InventoryEntryDraft, "position" | "note"> & {
+    position?: StockPosition | null;
+    note: string | null;
+  },
   removed: boolean
 ): Promise<InventoryEntry> {
   const [kind, personId] = draft.personId.split(":");
@@ -342,11 +349,11 @@ async function writeSnapshot(
        benefit_start_year, benefit_years, benefit_month, annual_benefit, removed,
        stock_market, stock_symbol, stock_shares, stock_unit_price, stock_quote_month,
        stock_quoted_at, stock_fetched_at, stock_quote_source, stock_quote_name,
-       stock_quote_kind, stock_delay_minutes, stock_time_zone
+       stock_quote_kind, stock_delay_minutes, stock_time_zone, note, lending_direction
      ) values (
        $1, $2::date, $3, $4, $5, $6, $7, $8, $9, $10, $11,
        $12, $13, $14, $15, $16, $17, $18, $19, $20,
-       $21, $22, $23, $24, $25::date, $26, $27, $28, $29, $30, $31, $32
+       $21, $22, $23, $24, $25::date, $26, $27, $28, $29, $30, $31, $32, $33, $34
      )
      on conflict (ledger_id, month, entry_id) do update
        set person_user_id = excluded.person_user_id, person_profile_id = excluded.person_profile_id,
@@ -362,7 +369,8 @@ async function writeSnapshot(
            stock_quote_month = excluded.stock_quote_month, stock_quoted_at = excluded.stock_quoted_at,
            stock_fetched_at = excluded.stock_fetched_at, stock_quote_source = excluded.stock_quote_source,
            stock_quote_name = excluded.stock_quote_name, stock_quote_kind = excluded.stock_quote_kind,
-           stock_delay_minutes = excluded.stock_delay_minutes, stock_time_zone = excluded.stock_time_zone
+           stock_delay_minutes = excluded.stock_delay_minutes, stock_time_zone = excluded.stock_time_zone,
+           note = excluded.note, lending_direction = excluded.lending_direction
      returning ${entryColumns}`,
     [
       ledgerId, `${month}-01`, id, kind === "user" ? personId : null,
@@ -373,7 +381,8 @@ async function writeSnapshot(
       plan?.annualBenefit ?? null, removed, position?.market ?? null, position?.symbol ?? null,
       position?.shares ?? null, quote?.unitPrice ?? null, quote ? `${quote.month}-01` : null,
       quote?.quotedAt ?? null, quote?.fetchedAt ?? null, quote?.source ?? null,
-      quote?.name ?? null, quote?.kind ?? null, quote?.delayMinutes ?? null, quote?.timeZone ?? null
+      quote?.name ?? null, quote?.kind ?? null, quote?.delayMinutes ?? null, quote?.timeZone ?? null,
+      draft.note, draft.lendingDirection ?? null
     ]
   );
   return entryFor(result.rows[0], month);
@@ -385,7 +394,7 @@ async function inventoryWriteContext(
   requestedId: string,
   input: InventoryPutInput,
   now: () => number = Date.now
-): Promise<{ id: string; access: Access }> {
+): Promise<{ id: string; access: Access; current: EntryRow | undefined }> {
   const id = inventoryUuidSchema.parse(requestedId);
   const access = await lockedInventoryAccess(client, scope, "write", now);
   const current = await effectiveEntry(client, access.ledgerId, id, input.month);
@@ -403,8 +412,13 @@ async function inventoryWriteContext(
       409, "client_refresh_required", "This entry contains a stock position. Refresh your client before editing it."
     );
   }
+  if (input.lendingDirection === undefined && current?.lending_direction != null) {
+    throw new InventoryError(
+      409, "client_refresh_required", "This entry contains lending data. Refresh your client before editing it."
+    );
+  }
   await validatePerson(client, access, input.personId, current);
-  return { id, access };
+  return { id, access, current };
 }
 
 export async function prepareInventoryEntryWrite(
@@ -421,7 +435,7 @@ export async function putInventoryEntry(
   now: () => number = Date.now,
   serverQuote?: StockQuote
 ): Promise<{ entry: InventoryEntry }> {
-  const { id, access } = await inventoryWriteContext(client, scope, requestedId, input, now);
+  const { id, access, current } = await inventoryWriteContext(client, scope, requestedId, input, now);
   let position: StockPosition | null = null;
   if (input.position) {
     if (!serverQuote) throw stockQuoteUnavailable();
@@ -432,6 +446,7 @@ export async function putInventoryEntry(
   }
   const draft = {
     ...input, position,
+    note: input.note === undefined ? current?.note ?? null : input.note,
     balance: position ? stockPositionBalance(position.shares, position.quote.unitPrice) : input.balance
   };
   return { entry: await writeSnapshot(client, access.ledgerId, id, input.month, draft, false) };
@@ -468,7 +483,8 @@ export async function deleteInventoryEntry(
 }
 
 export async function getInventoryHistory(
-  client: PoolClient, scope: InventoryScope, requestedMonth: string, now: () => number = Date.now
+  client: PoolClient, scope: InventoryScope, requestedMonth: string,
+  groupBy?: "CHANNEL", now: () => number = Date.now
 ): Promise<InventoryHistory> {
   const month = inventoryMonthSchema.parse(requestedMonth);
   const access = await lockedInventoryAccess(client, scope, "read", now);
@@ -487,6 +503,7 @@ export async function getInventoryHistory(
   );
   const groups = await client.query<{
     month: string; person_id: string; asset_class: InventoryEntryDraft["assetClass"];
+    channel_type: InventoryEntryDraft["channelType"] | null;
     currency: InventoryEntryDraft["currency"]; total: string | null; values: string[];
     count: string; confirmed: string; carried: string; unvalued: string;
   }>(
@@ -497,8 +514,12 @@ export async function getInventoryHistory(
      select to_char(p.month, 'YYYY-MM') as month,
        case when e.person_user_id is not null then 'user:' || e.person_user_id
          else 'profile:' || e.person_profile_id end as person_id,
-       e.asset_class, e.currency, sum(e.balance)::text as total,
-       coalesce(array_agg(e.balance::text order by e.entry_id) filter (where e.balance is not null), array[]::text[]) as values,
+       e.asset_class, e.currency,
+       case when $3::boolean then e.channel_type else null end as channel_type,
+       sum(case when e.lending_direction = 'BORROWED' then -e.balance else e.balance end)::text as total,
+       coalesce(array_agg(
+         (case when e.lending_direction = 'BORROWED' then -e.balance else e.balance end)::text order by e.entry_id
+       ) filter (where e.balance is not null), array[]::text[]) as values,
        count(*)::text as count,
        count(*) filter (where e.month = p.month)::text as confirmed,
        count(*) filter (where e.month < p.month)::text as carried,
@@ -507,9 +528,10 @@ export async function getInventoryHistory(
        select distinct on (entry_id) * from inventory_entry
         where ledger_id = $1 and month <= p.month order by entry_id, month desc
      ) e where not e.removed
-     group by p.month, e.person_user_id, e.person_profile_id, e.asset_class, e.currency
-     order by p.month, person_id, e.asset_class, e.currency`,
-    values
+     group by p.month, e.person_user_id, e.person_profile_id, e.asset_class, e.currency,
+       case when $3::boolean then e.channel_type else null end
+     order by p.month, person_id, e.asset_class, e.currency, channel_type`,
+    [...values, groupBy === "CHANNEL"]
   );
   const safeCount = (value: string) => {
     const count = Number(value);
@@ -520,6 +542,7 @@ export async function getInventoryHistory(
   for (const row of groups.rows) {
     const group: InventoryHistoryGroup = {
       personId: row.person_id, assetClass: row.asset_class, currency: row.currency,
+      ...(row.channel_type === null ? {} : { channelType: row.channel_type }),
       total: row.total, values: row.values,
       count: safeCount(row.count), confirmed: safeCount(row.confirmed),
       carried: safeCount(row.carried), unvalued: safeCount(row.unvalued)
@@ -528,7 +551,7 @@ export async function getInventoryHistory(
     bucket.push(group);
     mapped.set(row.month, bucket);
   }
-  return { ledgerId: access.ledgerId, month, points: points.rows.map((point) => ({
+  return { ledgerId: access.ledgerId, month, ...(groupBy ? { groupBy } : {}), points: points.rows.map((point) => ({
     ...point, groups: mapped.get(point.month) ?? []
   })) };
 }

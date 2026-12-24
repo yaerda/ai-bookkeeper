@@ -6,7 +6,8 @@ import { deterministicUuid, sha256Hex } from './hash'
 import { parseXlsxRows } from './xlsx'
 import type { ParsedStatementFile, StatementAnomaly, StatementDirection, StatementProvider, StatementSourceRow } from './types'
 import { joinSafeNote, nonBlank } from './text'
-import { isSettledYuebaoYield, isYuebaoYield } from './yuebao'
+import { isSettledYuebaoYield, isYuebaoAutoTransfer, isYuebaoYield } from './yuebao'
+import { isAlipayInvestmentPurchase } from './investment'
 
 const alipayHeaders = ['交易时间', '交易分类', '交易对方', '对方账号', '商品说明', '收/支', '金额', '收/付款方式', '交易状态', '交易订单号', '商家订单号', '备注'] as const
 const wechatHeaders = ['交易时间', '交易类型', '交易对方', '商品', '收/支', '金额(元)', '支付方式', '当前状态', '交易单号', '商户单号', '备注'] as const
@@ -77,6 +78,9 @@ async function finalizeRows(
   const seen = new Map<string, number>()
   const completed: StatementSourceRow[] = []
   for (const row of rows) {
+    if (row.amountMinor === 0n) row.anomalies.push({
+      code: 'ZERO_AMOUNT', severity: 'excluded', message: '源账单金额为0元，默认排除，不计入收入或支出。',
+    })
     const duplicate = row.externalId ? counts.get(row.externalId)! > 1 : false
     if (!row.externalId) row.anomalies.push({ code: 'MISSING_EXTERNAL_ID', severity: 'review', message: '源账单缺少外部交易号，已改用文件指纹和行内容生成稳定编号。' })
     else if (duplicate) row.anomalies.push({ code: 'DUPLICATE_EXTERNAL_ID', severity: 'review', message: '同一文件里外部交易号重复，已改用行级指纹避免误合并。' })
@@ -115,6 +119,12 @@ async function parseAlipay(bytes: Uint8Array, fileName: string, ledgerId: string
       ? 'YUEBAO_YIELD' as const : undefined
     if (yieldDescription && direction === 'EXPENSE') anomalies.push({
       code: 'TYPE_REQUIRES_REVIEW', severity: 'review', message: '记录标记为余额宝收益，但源收支标记为支出，请人工核对。',
+    })
+    if (isYuebaoAutoTransfer(description)) anomalies.push({
+      code: 'YUEBAO_AUTO_TRANSFER', severity: 'excluded', message: '余额自动转入余额宝属于内部资金划转，默认排除，不计入收入或支出。',
+    })
+    if (isAlipayInvestmentPurchase(directionLabel, sourceCategory, description)) anomalies.push({
+      code: 'INVESTMENT_PURCHASE', severity: 'excluded', message: '源账单为“不计收支”的投资理财买入，默认排除，不计入收入或支出。',
     })
     if (direction === 'NON_FINANCIAL' && !incomeRule) anomalies.push({
       code: 'NON_FINANCIAL_DIRECTION', severity: 'review', message: '支付宝此行标记为“不计收支”；仅在核对退款关系后才应决定是否导入。',

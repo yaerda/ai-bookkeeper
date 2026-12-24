@@ -10,6 +10,7 @@ Azure Functions Node.js v4 API for offline-first ledger synchronization.
 - `HEAD /api/app-updates/{tag}/apk`
 - `POST /api/sync/push?ledgerId={optional-ledger-id}`
 - `GET /api/sync/pull?cursor=0&limit=200&ledgerId={optional-ledger-id}`
+- `GET /api/transactions/fx?ledgerId={ledger-id}&date=YYYY-MM-DD`
 - `GET /api/family/ledgers`
 - `POST /api/family/ledgers`
 - `GET /api/family/members?ledgerId={optional-owned-ledger-id}`
@@ -36,7 +37,7 @@ Azure Functions Node.js v4 API for offline-first ledger synchronization.
 - `PUT /api/inventory/entries/{entry-uuid}?ledgerId={ledger-id}`
 - `DELETE /api/inventory/entries/{entry-uuid}?ledgerId={ledger-id}`
 - `POST /api/inventory/entries/{entry-uuid}/confirm?ledgerId={ledger-id}`
-- `GET /api/inventory/history?ledgerId={ledger-id}&month=YYYY-MM`
+- `GET /api/inventory/history?ledgerId={ledger-id}&month=YYYY-MM[&groupBy=CHANNEL]`
 - `GET /api/inventory/stock-quote?ledgerId={ledger-id}&month=YYYY-MM&market={market}&symbol={symbol}`
 - `GET /api/inventory/fx?ledgerId={ledger-id}&month=YYYY-MM`
 - `GET /api/projects?ledgerId={ledger-id}`
@@ -75,6 +76,67 @@ authorized ledger rows; sync paging retains explicit outer server-version order.
 Existing rows without reliable provenance remain unknown rather than being
 backfilled as the owner or the next editor. A missing/invalid creator ID does not
 become a known recorder merely because an email string exists.
+
+## Transaction currency snapshots
+
+Transaction `amount` remains the **fixed CNY bookkeeping amount**, including for
+old clients and every existing monthly/category/trend/project aggregate. Web
+manual entry defaults to CNY and also supports HKD and USD. Foreign transactions
+add one optional, nullable `foreignAmount` object to the existing JSON payload:
+
+```json
+{
+  "amount": 20,
+  "foreignAmount": {
+    "currency": "USD",
+    "amount": "10.00",
+    "rate": "0.5",
+    "rateDate": "2026-10-15"
+  }
+}
+```
+
+The nested amount is the positive original amount, serialized as a two-decimal
+string. `rate` is **foreign currency units per CNY 1**, exactly matching the
+reference provider's direction; it is not CNY per foreign unit. Reference rates
+and manual rates use decimal strings with up to 6 integer and 14 fractional digits.
+The rate date is the actual publication date, or null for a manual override.
+Conversion divides original minor units by that exact rate, rounds HALF UP once,
+and verifies that the result is representable in the existing numeric CNY field
+without losing a cent. Missing, zero-result, malformed, unsupported or mismatched
+foreign data is rejected rather than treated as CNY or a 1:1 rate.
+
+Omitted/null foreign details mean CNY on a new record. On an existing foreign
+record, omitted details preserve the existing snapshot when the CNY amount is
+unchanged, including legacy note/category/date edits, retries and soft deletes.
+A legacy amount change is rejected with HTTP 400
+`currency_client_update_required`, so older Android clients retain an explicit
+failed sync rather than erasing foreign data. Their existing unknown-field-tolerant
+reader still displays the correct CNY value. A currency-aware client can explicitly
+send a new snapshot or null to switch back to CNY. Recorder, project, optimistic
+version and ledger-access behavior remain unchanged.
+
+`GET /transactions/fx` requires ordinary Entra authentication and read access to
+the requested ledger, not an inventory grant or an inventory passcode setting.
+Access is rechecked after fetching. The endpoint reuses the bounded public ECB/
+Frankfurter provider with a calendar-day request, `no-store` responses, five-second
+upstream deadline, 32-date cache and 8 pending-date bound. Only the date and fixed
+CNY/HKD/USD currency codes go upstream, never amounts, merchants, users or grants.
+Future dates are capped at today for the provider request; the response
+`requestedDate` remains bound to the client's selected date and `date` reports the
+actual reference day. Existing inventory month-end semantics remain unchanged.
+
+No database migration, backfill, new grant or AI activation is required: the
+snapshot lives in `ledger_transaction.payload`. Deploy the compatible backend
+before Web. Once foreign transactions exist, do not roll back to a backend that
+can discard `foreignAmount` on legacy writes.
+
+The backend and Web currency release was deployed on **2026-10-16**, without a
+database migration or permission/configuration changes. The active backend package
+is `ee89a240-aab6-440e-9b9a-b0a38efe88e1.zip`, with 7,679 file contents matching the
+approved archive. Existing 30 app settings and 37 functions were preserved;
+`transactionFx` is the only added function, for 38 total. Public database access
+remains disabled and the new anonymous FX request is rejected with HTTP 401.
 
 ## Shared project tags
 
@@ -363,14 +425,69 @@ invitations or login/access rights. Archiving retains financial history.
 
 PUT takes `{ month, expectedRevision, ...InventoryEntryDraft }` and returns
 `{ entry }`. Draft fields are `personId`, `name`, `channelType`, `channelName`,
-`assetClass`, `currency`, `balance`, nullable `insurance`, and nullable `position`. Names/channel
-labels are normalized and limited to 100 characters. Channels are `WECHAT`,
+`assetClass`, `currency`, `balance`, nullable `insurance`, nullable `position`,
+optional nullable `lendingDirection`, and optional nullable `note`. Names/channel labels are normalized and limited
+to 100 characters. Channels are `WECHAT`,
 `ALIPAY`, `BANK`, `BROKER`, `INSURANCE`, `OTHER`; asset classes are `DEPOSIT`,
-`WEALTH`, `INVESTMENT` (insurance always uses `INVESTMENT`). Currency defaults
+`WEALTH`, `INVESTMENT`, `LENDING` (insurance always uses `INVESTMENT`). Currency defaults
 to `CNY`; only `CNY`, `HKD` and `USD` are supported. Money is a **decimal string**,
 nonnegative with at most 14 integer digits and two decimals, serialized with
 two decimals. Exponents, numeric JSON values and leading-zero strings are
 rejected. `balance: null` means unvalued, never zero.
+
+`LENDING` is the Web “拆借” class and requires `lendingDirection: "BORROWED"`
+(收储, negative contribution) or `"LENT"` (出借, positive contribution).
+Other classes require a null/omitted direction. Stored and input `balance` remain
+nonnegative magnitudes: the direction supplies the sign for displayed amounts,
+group totals, ordering, FX and historical values. Null valuation stays null.
+Every returned entry includes nullable `lendingDirection`; legacy rows have null.
+Directions belong to monthly snapshots and survive carry, confirmation and
+tombstones. A later explicit change of direction never rewrites an earlier month.
+Omitting direction when editing an existing lending row cannot silently turn a
+liability into an ordinary positive asset; legacy edits receive a refresh-required
+conflict unless an explicit, valid direction/class change is supplied.
+
+Apply `015_inventory_lending.sql` before deploying this backend and Web. It adds
+the nullable direction column and expands the existing class constraint, without
+backfilling balances, changing revisions/timestamps, or adding grants. The existing
+unsigned-balance constraint and insurance/stock compatibility constraints remain.
+Migration 015 and the channel/lending backend and Web release were deployed on
+**2026-10-16**, in schema → backend → Web order. The private-network migration
+preserved existing entries, notes, revisions, timestamps and ACLs; its temporary
+container and subnet were removed. Public database access remains disabled.
+Production migrations 014 and 015 are complete and must not be replayed.
+
+The earlier lending rollout archive had 7,677 files matching its approved package;
+all 30 app settings and 37 function registrations were preserved. For Flex Consumption,
+resolve the active package from deployment storage `kudu-state.json`:
+`ActiveDeploymentId` → `Deployments[id].UploadedPackageName`, requiring a complete,
+successful deployment. Do not assume the active blob is named `released-package.zip`;
+that rollout used `04158b25-607d-4e55-83c1-5bb37675fa37.zip`; see the currency rollout
+above for the newer active package.
+Read deployment state in memory and retain only selected non-secret metadata.
+Archive compression may differ, so compare individual file hashes rather than only
+whole-ZIP hashes. Remote/Oryx build remained disabled.
+
+`note` is an optional monthly entry remark, not a global asset description or
+transaction note. PUT accepts a string or `null`; every returned entry includes
+`note: string | null`, including migrated legacy rows (`null`). Strings are limited
+to **300 JavaScript UTF-16 code units before trimming** (an emoji outside the BMP
+uses two units). Surrounding JavaScript whitespace is trimmed; internal spaces,
+tabs, CR/LF, Unicode and emoji are preserved without NFKC normalization. Empty or
+whitespace-only strings and explicit `null` clear the note to canonical `null`.
+Non-string/non-null values, overlong input, NUL, C0/C1 controls other than tab,
+CR and LF, and unpaired UTF-16 surrogates return 400 `invalid_request`.
+
+Omitting `note` is **not** a clear: old/cached clients retain the effective note at
+the selected month, including on inherited edits; a new entry with omission gets
+`null`. Notes share the entry's month, revision and authorization checks. Automatic
+carry-forward, confirm-unchanged, stock valuation updates and tombstones preserve
+them. An explicit clear carries as `null`; neither editing nor deleting a month
+rewrites earlier months or later explicit/confirmed snapshots. A later explicit
+snapshot that reappears after a tombstone retains its own note. Stale/retried
+writes still return the existing revision conflict rather than overwriting notes.
+Notes are excluded from aggregate history responses, quote-provider requests,
+transactions and sync records.
 
 `expectedRevision: 0` requires a new entry UUID within the ledger, including no
 future or tombstoned snapshots for that ID. Otherwise the effective revision at
@@ -528,9 +645,25 @@ by `{ personId, assetClass, currency }`. Each group returns:
   per-entry input cap; null only when all present entries are unvalued.
 - `count`, `confirmed`, `carried`, `unvalued`: safe integer counts;
   `confirmed + carried = count`, using source month versus point month.
-- `values`: each valued effective entry's original two-decimal balance string,
+- `values`: each valued effective entry's two-decimal signed contribution,
   including zero; null balances, absent entries and tombstones are excluded.
   No entry IDs, holdings or quotes are included in this array.
+
+The new Web opts in with `&groupBy=CHANNEL`. That response also includes
+`groupBy: "CHANNEL"` and groups by `{ personId, assetClass, currency, channelType }`,
+returning `channelType` on every group. Different named banks or wallets within a
+type are combined, while a historical channel reassignment takes effect only from
+its snapshot month. Omitting the parameter retains the legacy grouping and response
+shape, so cached clients are not broken by splitting an existing group into duplicates.
+The new Web requires the discriminator and rejects missing/invalid channel metadata
+instead of attributing unknown balances to an arbitrary channel.
+
+Only lending groups may have signed negative contributions: `BORROWED` negates each
+stored magnitude before SQL aggregation; `LENT` and ordinary assets remain positive.
+Both `values` and `total` follow this rule, including exact cancellation to zero.
+The Web still rounds FX **per signed entry**, including when the native net total is
+zero; e.g. two borrowed USD `0.01` and a lent USD `0.02` can produce a nonzero CNY
+rounding residual. Neither missing valuation nor missing FX is replaced with zero.
 
 `values.length = count - unvalued`; `total` is their exact native sum, or null
 when all present entries are unvalued. For exact parity with current inventory
@@ -546,6 +679,11 @@ distinguish no history yet from zero after removals. Absent groups are not
 fabricated zero-valued holdings; currencies are never mixed. Departed user labels
 remain available in the snapshot people list. Web performs selected person/class
 filtering and optional dated FX using the existing protected FX endpoint.
+Channel toggles apply before FX requirements and aggregation. Optional MoM/YoY
+amount comparisons retrieve the preceding twelve-month range through the same
+authorized, `no-store`, abortable history API; only required baseline FX months are
+loaded, with the existing three-request concurrency bound. Missing/incomplete
+baselines produce an unavailable comparison rather than a fabricated zero.
 
 Interfaces added: `StockPositionDraft`, `StockPosition`, `StockQuote`,
 `StockQuoteRequest`, `stockPositionBalance` and strict schemas in
@@ -694,8 +832,8 @@ Only exact current-ledger category name/type matches yield a category ID.
 The existing category service may seed/reconcile catalog entries, but extraction
 never inserts, updates or deletes financial transactions.
 
-Daily transactions have no currency field and the Web bookkeeping UI is CNY.
-The internal model schema therefore requires a currency code and separate
+The automatic OCR review flow remains CNY-only, independently of the new manual
+Web currency selector. The internal model schema requires a currency code and separate
 currency confidence for every row and the summary. Only identified CNY/RMB
 with currency confidence at least 0.8 can produce a ready-to-review numeric
 amount. USD, HKD and all other currencies yield `amount: null` with
@@ -704,9 +842,10 @@ uncertain ¥/$/元 context) or contradictory receipt/row currency yields
 `CURRENCY_REQUIRES_REVIEW` and a null amount. Chinese text alone does not prove
 CNY; clear RMB context remains supported normally. Unsafe or mixed-currency
 totals also remain null rather than adding unlike units or presenting a foreign
-total as CNY. Currency fields are internal only; the public draft shape and
-transaction schema are unchanged. No live or guessed FX conversion occurs.
-The user can explicitly enter a manually converted RMB amount in the review UI.
+total as CNY. OCR currency fields remain internal and the public OCR draft shape
+is unchanged. Extraction performs no live or guessed FX conversion.
+The user can explicitly enter a manually converted RMB amount in the review UI,
+or use manual Web entry to preserve HKD/USD with a chosen rate snapshot.
 
 Draft item IDs are generated once for the returned response. The Web client must
 retain them as the later `syncId` when confirming/retrying accepted or conflicted
@@ -1012,6 +1151,36 @@ node dist\scripts\migrate.js 011_inventory_stock_positions.sql 012_inventory_gra
 The migration CLI retains a ten-second PostgreSQL connection timeout. These
 examples describe operator actions; tests execute SQL only in in-memory PGlite.
 
+**Monthly entry notes require `014_inventory_entry_notes.sql` before the updated
+backend, followed by the updated Web client.** For an environment already on
+`013` (including `009`–`012`), an authorized operator should select only:
+
+```powershell
+node dist\scripts\migrate.js 014_inventory_entry_notes.sql
+```
+
+The compiled migration CLI must first be built with `npm run build`. Migration
+`014` adds nullable `inventory_entry.note` with canonical-text and UTF-16-length
+constraints; it has no backfill, default, new grant or unrelated data rewrite.
+Existing snapshots read as `null`, and rerunning it preserves stored notes,
+revisions and timestamps. Existing inventory-entry table grants cover the column.
+Complete the backend rollout before shipping clients that send `note`, because
+the older strict API rejects the new property. Do not deploy the updated backend
+before the migration: its entry queries require the column.
+Production completed `014`, the notes-enabled backend and Web rollout on
+2026-09-11; see `docs\handoff\2026-09-09.md` for the release state. Do not replay
+already-applied migrations. Use an authorized private-database operator process,
+without opening PostgreSQL network access or expanding runtime grants.
+
+Targeted note/snapshot validation uses local in-memory PGlite only:
+
+```powershell
+node .\node_modules\tsx\dist\cli.mjs --test test\inventoryModels.test.ts test\inventoryNotes.test.ts `
+  test\inventoryNoteMigration.test.ts test\inventory.test.ts test\inventoryStocksHistory.test.ts `
+  test\inventoryMigration.test.ts test\inventoryStockMigration.test.ts test\webContract.test.ts
+npm run build
+```
+
 `PG_RUNTIME_USER` optionally grants the Function managed identity the explicit
 DML/sequence permissions. No-argument full migration runs retain the legacy
 family, transaction, category and account-privacy grants. **Filename-selected
@@ -1024,6 +1193,7 @@ Selecting `009` and `010` together applies them in lexical order with exactly
 four scoped GRANT statements, without replaying `001`–`008` or changing unselected
 object ACLs. Selecting `011_inventory_stock_positions.sql` issues **no grants**:
 the existing inventory-entry table grants cover the new nullable columns.
+Selecting `014_inventory_entry_notes.sql` likewise issues **no grants**.
 Selecting `012_inventory_grant_extension.sql` issues only
 `GRANT UPDATE (extended_at) ON inventory_privacy_grant`; it does not grant table
 UPDATE, expiry/creation-time/settings-version changes, or other column updates.
@@ -1043,8 +1213,9 @@ stocks. `012` adds the nullable renewal marker and permits only five/ten-minute
 grant durations while preserving existing expiry values. They are rerunnable without rewriting
 transaction, category, privacy or existing profile/inventory data.
 The updated family/inventory name queries require `010` and runtime SELECT on
-`account_profile`; the stock/history implementation requires `011`, and renewal
-requires `012` plus its column grant, before deploying the new API. Missing schema
+`account_profile`; the stock/history implementation requires `011`, renewal
+requires `012` plus its column grant, and monthly notes require `014`, before
+deploying the new API. Missing schema
 is not silently treated as missing user data. Apply migrations and deployment through
 your existing authorized operations process before enabling clients. Running
 tests/builds does not apply production migrations, change networking/resources

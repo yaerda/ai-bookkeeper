@@ -3,6 +3,20 @@ import { entry, grantToken, insurance, ledgerId, rates, snapshot } from './fixtu
 import { parseInsurancePlan, parseInventoryDraft, parseInventoryEntry, parseInventoryRates, parseInventorySnapshot, parseInventoryUnlock } from './validation'
 
 describe('inventory response boundaries', () => {
+  it('requires a lending direction only for lending and keeps the stored balance nonnegative', () => {
+    const borrowed = entry({ assetClass: 'LENDING', lendingDirection: 'BORROWED', balance: '123.45' })
+    expect(parseInventoryEntry(borrowed, '2026-09')).toEqual(borrowed)
+    expect(parseInventoryEntry({ ...borrowed, lendingDirection: 'LENT' }, '2026-09').balance).toBe('123.45')
+    for (const input of [
+      { ...borrowed, lendingDirection: null }, { ...borrowed, lendingDirection: undefined },
+      { ...borrowed, lendingDirection: 'INVALID' }, { ...borrowed, balance: '-123.45' },
+      { ...borrowed, assetClass: 'DEPOSIT' }, { ...borrowed, channelType: 'INSURANCE' },
+    ]) expect(() => parseInventoryEntry(input, '2026-09')).toThrow()
+    const legacy = { ...entry() }
+    Reflect.deleteProperty(legacy, 'lendingDirection')
+    expect(parseInventoryEntry(legacy, '2026-09').lendingDirection).toBeNull()
+  })
+
   it('accepts a scoped snapshot and rejects wrong ledger, month, person and duplicate entries', () => {
     expect(parseInventorySnapshot(snapshot(), ledgerId, '2026-09')).toEqual(snapshot())
     for (const data of [
@@ -21,6 +35,17 @@ describe('inventory response boundaries', () => {
       entry({ balance: '-1.00' }),
       { ...entry(), currency: 'EUR' },
     ]) expect(() => parseInventoryEntry(data, '2026-09')).toThrow()
+  })
+
+  it('accepts legacy snapshots without notes and validates notes on current and inherited entries', () => {
+    const legacy = { ...entry() }
+    Reflect.deleteProperty(legacy, 'note')
+    expect(parseInventoryEntry(legacy, '2026-09').note).toBeNull()
+    expect(parseInventoryEntry(entry({ note: ' 本月说明\n保留 🍊 ' }), '2026-09').note).toBe('本月说明\n保留 🍊')
+    expect(parseInventoryEntry(entry({ sourceMonth: '2026-08', carried: true, note: '上月说明' }), '2026-09').note).toBe('上月说明')
+    for (const note of [123, {}, 'a'.repeat(301), 'invalid\u0000note']) {
+      expect(() => parseInventoryEntry({ ...entry(), note }, '2026-09')).toThrow()
+    }
   })
 
   it('keeps cash value separate from a complete insurance schedule', () => {

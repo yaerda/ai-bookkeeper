@@ -1,9 +1,11 @@
 export const INVENTORY_CURRENCIES = ['CNY', 'HKD', 'USD'] as const
-export const INVENTORY_ASSET_CLASSES = ['DEPOSIT', 'WEALTH', 'INVESTMENT'] as const
+export const INVENTORY_ASSET_CLASSES = ['DEPOSIT', 'WEALTH', 'INVESTMENT', 'LENDING'] as const
+export const INVENTORY_LENDING_DIRECTIONS = ['BORROWED', 'LENT'] as const
 export const INVENTORY_CHANNELS = ['WECHAT', 'ALIPAY', 'BANK', 'BROKER', 'INSURANCE', 'OTHER'] as const
 export type InventoryCurrency = typeof INVENTORY_CURRENCIES[number]
 export type InventoryDisplayCurrency = InventoryCurrency | 'ORIGINAL'
 export type InventoryAssetClass = typeof INVENTORY_ASSET_CLASSES[number]
+export type InventoryLendingDirection = typeof INVENTORY_LENDING_DIRECTIONS[number]
 export type InventoryChannel = typeof INVENTORY_CHANNELS[number]
 export type InventoryGrouping = 'PERSON' | 'CHANNEL' | 'ASSET_CLASS'
 export const STOCK_MARKETS = ['CN_SH', 'CN_SZ', 'HK', 'US'] as const
@@ -67,9 +69,11 @@ export interface InsurancePlan {
 export interface InventoryEntryDraft {
   personId: string
   name: string
+  note: string | null
   channelType: InventoryChannel
   channelName: string
   assetClass: InventoryAssetClass
+  lendingDirection: InventoryLendingDirection | null
   currency: InventoryCurrency
   balance: string | null
   insurance: InsurancePlan | null
@@ -90,6 +94,7 @@ export interface InventoryHistoryGroup {
   personId: string
   assetClass: InventoryAssetClass
   currency: InventoryCurrency
+  channelType: InventoryChannel
   total: string | null
   values: string[]
   count: number
@@ -107,6 +112,7 @@ export interface InventoryHistoryPoint {
 export interface InventoryHistory {
   ledgerId: string
   month: string
+  groupBy: 'CHANNEL'
   points: InventoryHistoryPoint[]
 }
 

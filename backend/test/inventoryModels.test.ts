@@ -9,6 +9,7 @@ import {
   inventoryMoneySchema,
   inventoryMonthQuerySchema,
   inventoryMonthSchema,
+  inventoryNoteSchema,
   inventoryPatchPersonSchema,
   inventoryPutSchema,
   inventoryUnlockSchema
@@ -37,6 +38,63 @@ const plan = {
 };
 
 describe("strict inventory DTO validation", () => {
+  it("requires an explicit lending direction only for lending and preserves unsigned input magnitudes", () => {
+    for (const lendingDirection of ["BORROWED", "LENT"]) {
+      const parsed = inventoryDraftSchema.parse({ ...draft, assetClass: "LENDING", lendingDirection });
+      assert.equal(parsed.lendingDirection, lendingDirection);
+      assert.equal(parsed.balance, "123.40");
+    }
+    for (const input of [
+      { ...draft, assetClass: "LENDING" },
+      { ...draft, assetClass: "LENDING", lendingDirection: null },
+      { ...draft, assetClass: "LENDING", lendingDirection: "OTHER" },
+      { ...draft, lendingDirection: "BORROWED" },
+      { ...draft, assetClass: "LENDING", lendingDirection: "BORROWED", balance: "-100.00" },
+      { ...draft, assetClass: "LENDING", lendingDirection: "LENT", channelType: "INSURANCE" }
+    ]) assert.equal(inventoryDraftSchema.safeParse(input).success, false);
+    assert.equal(inventoryDraftSchema.parse({ ...draft, lendingDirection: null }).lendingDirection, null);
+  });
+
+  it("keeps omitted notes distinct from explicit clears and trims without normalizing their contents", () => {
+    for (const schema of [inventoryDraftSchema, inventoryPutSchema]) {
+      const input = schema === inventoryDraftSchema ? draft : { ...draft, month: "2026-09", expectedRevision: 0 };
+      const omitted = schema.parse(input);
+      assert.equal(Object.hasOwn(omitted, "note"), false);
+      assert.equal(omitted.note, undefined);
+      for (const note of [null, "", " \t\r\n\u00a0\u3000\ufeff "]) {
+        const parsed = schema.parse({ ...input, note });
+        assert.equal(Object.hasOwn(parsed, "note"), true);
+        assert.equal(parsed.note, null);
+      }
+      const note = "存款　Ａ  e\u0301\t😀\r\n  下月复核";
+      assert.equal(schema.parse({ ...input, note: ` \t${note}\n\u3000` }).note, note);
+    }
+  });
+
+  it("bounds notes by input UTF-16 units and rejects unsafe text instead of silently stripping it", () => {
+    for (const note of ["中".repeat(300), "😀".repeat(150), `${"a".repeat(298)}😀`]) {
+      assert.equal(note.length, 300);
+      assert.equal(inventoryNoteSchema.parse(note), note);
+    }
+    const controls = Array.from({ length: 160 }, (_, index) => index)
+      .filter((code) => (code < 32 && ![9, 10, 13].includes(code)) || code >= 127)
+      .map((code) => String.fromCharCode(code));
+    for (const note of [
+      0, false, [], {}, undefined, "x".repeat(301), "😀".repeat(151),
+      `${"x".repeat(299)}😀`, ` ${"x".repeat(300)}`, " ".repeat(301),
+      ...controls, ...controls.map((control) => `before${control}after`),
+      "\ud800", "\udfff", "\ud800x", "x\udfff", "\udfff\ud800", "😀\ud800"
+    ]) {
+      assert.equal(inventoryNoteSchema.safeParse(note).success, false, JSON.stringify(note));
+      if (note !== undefined) {
+        assert.equal(inventoryDraftSchema.safeParse({ ...draft, note }).success, false, JSON.stringify(note));
+        assert.equal(inventoryPutSchema.safeParse({
+          ...draft, note, month: "2026-09", expectedRevision: 0
+        }).success, false, JSON.stringify(note));
+      }
+    }
+  });
+
   it("accepts exact decimal strings without floating-point conversion and preserves null valuation", () => {
     for (const [input, expected] of [
       ["0", "0.00"], ["0.1", "0.10"], ["0.01", "0.01"],

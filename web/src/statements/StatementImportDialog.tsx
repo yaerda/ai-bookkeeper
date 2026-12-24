@@ -7,7 +7,6 @@ import { formatInventoryMoney } from '../inventory/money'
 import { isAbortError } from '../inventory/errors'
 import { ProjectSelector } from '../projects/ProjectSelector'
 import type { ProjectBinding, ProjectSelection } from '../projects/types'
-import { transactionRecordedBySummary } from '../transactionRecordedBy'
 import type { LedgerCategory, Transaction } from '../types'
 import { parseStatementFile } from './adapters'
 import {
@@ -21,6 +20,7 @@ import {
   markBatchFailure,
   materializeReviewRows,
   partitionStatementRows,
+  remainingStatementRows,
   replaceDraft,
   selectStatementRows,
   selectedImportRows,
@@ -32,12 +32,12 @@ import {
 } from './model'
 import { actionableCategoryMatches, aiCategoryCandidates, matchStatementCategories } from './categoryMatching'
 import { StatementCategoryMapping } from './StatementCategoryMapping'
+import { StatementMatchDetails } from './StatementMatchDetails'
 import { StatementSelectAll, StatementSortButton } from './StatementTableControls'
 import { useAiCategoryMatching } from './useAiCategoryMatching'
 import { AI_CATEGORY_MATCHING_ENABLED } from './features'
 import './statements.css'
 import type {
-  ExistingStatementMatch,
   ParsedStatementFile,
   StatementAnomalyCode,
   StatementQuickFilters,
@@ -47,8 +47,6 @@ import type {
   StatementSortKey,
 } from './types'
 import { formatChinaTimestamp, replaceChinaDate } from './chinaTime'
-
-const existingCurrency = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY' })
 
 function importMessage(reason: unknown) {
   if (reason instanceof ApiError) {
@@ -80,6 +78,9 @@ function rowLabel(row: StatementReviewRow) {
 const anomalyLabels: Record<StatementAnomalyCode, string> = {
   CONFIRMED_REFUND_OFFSET: '已确认退款对冲',
   SOURCE_FULLY_REFUNDED: '源支出已全额退款',
+  ZERO_AMOUNT: '零元记录',
+  YUEBAO_AUTO_TRANSFER: '余额宝内部转账',
+  INVESTMENT_PURCHASE: '投资买入默认排除',
   UNLINKED_REFUND: '退款收入缺少原单链接',
   PARTIAL_REFUND: '部分退款需复核',
   NON_FINANCIAL_DIRECTION: '不计收支待判定',
@@ -113,22 +114,6 @@ function sourceCategoryOptions(rows: readonly StatementReviewRow[]) {
 
 function unresolvedFrozenRows(rows: readonly StatementReviewRow[]) {
   return rows.filter((row) => row.submitted && row.state !== 'SAVED')
-}
-
-function existingDetail(item: ExistingStatementMatch, canViewIncome: boolean) {
-  const transaction = item.transaction
-  if (transaction.type === 'INCOME' && !canViewIncome) {
-    return {
-      title: item.kind === 'EXACT_SYNC' ? '已导入收入（已隐藏）' : '收入候选（已隐藏）',
-      description: '该历史收入受隐私保护，需验证后查看明细。',
-      amount: '已隐藏',
-    }
-  }
-  return {
-    title: item.kind === 'EXACT_SYNC' ? '稳定编号已存在' : '同日同商户同金额候选',
-    description: [transaction.categoryName ?? '未分类', transaction.merchantName ?? '无商户', transaction.note ?? '无备注'].join(' · '),
-    amount: `${transaction.type === 'INCOME' ? '+' : '-'}${existingCurrency.format(transaction.amount)}`,
-  }
 }
 
 function rowTime(row: StatementReviewRow) {
@@ -237,17 +222,19 @@ export function StatementImportDialog({
     ? matchStatementCategories(parsed, categories, categoryOverrides, aiMatching.matches) : localMatches,
   [parsed, categories, categoryOverrides, aiMatching.matches, localMatches])
   const rows = useMemo(() => materializeReviewRows(parsed, categories, existingState.transactions, drafts, categoryMatches), [categories, drafts, existingState.transactions, parsed, categoryMatches])
-  const actionableMatches = useMemo(() => actionableCategoryMatches(categoryMatches, rows), [categoryMatches, rows])
-  const aiCandidates = useMemo(() => AI_CATEGORY_MATCHING_ENABLED ? aiCategoryCandidates(localMatches, rows, drafts) : [], [localMatches, rows, drafts])
-  const ignoredCategoryRows = rows.length - actionableMatches.reduce((count, match) => count + match.rowCount, 0)
-  const displayed = useMemo(() => sortRows(filterRows(rows, filters), sortKey, sortDirection), [filters, rows, sortDirection, sortKey])
+  const remainingRows = useMemo(() => remainingStatementRows(rows), [rows])
+  const savedCount = rows.length - remainingRows.length
+  const actionableMatches = useMemo(() => actionableCategoryMatches(categoryMatches, remainingRows), [categoryMatches, remainingRows])
+  const aiCandidates = useMemo(() => AI_CATEGORY_MATCHING_ENABLED ? aiCategoryCandidates(localMatches, remainingRows, drafts) : [], [localMatches, remainingRows, drafts])
+  const ignoredCategoryRows = remainingRows.length - actionableMatches.reduce((count, match) => count + match.rowCount, 0)
+  const displayed = useMemo(() => sortRows(filterRows(remainingRows, filters), sortKey, sortDirection), [filters, remainingRows, sortDirection, sortKey])
   const tables = useMemo(() => partitionStatementRows(displayed), [displayed])
   const bulkSelection = statementBulkSelection(tables.main)
-  const excludedCount = rows.filter((row) => row.excludedByDefault || row.exactImported).length
+  const excludedCount = remainingRows.filter((row) => row.excludedByDefault || row.exactImported).length
   const selected = useMemo(() => selectedImportRows(rows), [rows])
   const totals = useMemo(() => selectedTotals(rows), [rows])
   const hiddenSelected = selected.length - displayed.filter((row) => row.selected && (row.state === 'PENDING' || row.state === 'UNKNOWN')).length
-  const detailRow = rows.find((row) => row.id === detailRowId) ?? null
+  const detailRow = remainingRows.find((row) => row.id === detailRowId) ?? null
   const activeNames = activeProjectNames(projects)
   const operationBusy = Boolean(operation)
   const unresolved = unresolvedFrozenRows(rows)
@@ -263,11 +250,13 @@ export function StatementImportDialog({
 
   const parseChosenFile = async (file?: File) => {
     if (!file || operationBusy) return
-    if (rows.length > 0) {
+    if (remainingRows.length > 0) {
       setError('当前账单仍在对照中；请先明确清空或继续处理，避免丢失已冻结的重试数据。')
       setFileSelection((current) => current + 1)
       return
     }
+    if (rows.length > 0) setExistingRetry((current) => current + 1)
+    setDetailRowId('')
     const sequence = ++parseSequence.current
     setOperation('parsing')
     setError('')
@@ -283,7 +272,7 @@ export function StatementImportDialog({
       setFilters(defaultQuickFilters())
       setBulkProjectSelection([])
       setFileSelection((current) => current + 1)
-      setNotice(`已解析 ${next.rows.length} 行 ${next.provider === 'ALIPAY' ? '支付宝' : '微信'} 账单；尚未写入账本。`)
+      setNotice(`已解析 ${next.rows.length} 行，尚未保存。`)
     } catch (reason) {
       if (!alive.current || sequence !== parseSequence.current) return
       setParsed(null)
@@ -325,7 +314,7 @@ export function StatementImportDialog({
 
   const requestClose = () => {
     if (operationBusy) return
-    if (rows.length) {
+    if (remainingRows.length) {
       setCloseAfterDiscard(true)
       setDiscardRequested(true)
     } else onClose()
@@ -481,14 +470,17 @@ export function StatementImportDialog({
         try { await onCommitted() } catch { refreshFailed = true }
       }
       setNotice(accepted > 0 || conflicts > 0
-        ? `已提交 ${accepted} 笔${conflicts ? `，${conflicts} 笔与云端冲突` : ''}${refreshFailed ? '；账本刷新失败，请勿重复导入。' : '。未知结果的批次不会自动重试。'}`
+        ? `已保存 ${accepted} 笔${conflicts ? `，${conflicts} 笔与云端冲突` : ''}${refreshFailed ? '；账本刷新失败，请勿重复导入。' : '。未知结果不会自动重试。'}`
         : '没有可提交的行。')
     } catch (reason) {
       if (alive.current && !isAbortError(reason)) {
         setError(`${importMessage(reason)}${accepted > 0 ? ` 已有 ${accepted} 笔提交；其余待核对。` : ''}${refreshFailed ? ' 账本刷新失败，请勿重复导入已提交项目。' : ''}`)
       }
     } finally {
-      if (alive.current) setOperation('')
+      if (alive.current) {
+        setOperation('')
+        if (accepted > 0) setExistingRetry((current) => current + 1)
+      }
       if (saveController.current === controller) saveController.current = null
     }
   }
@@ -529,7 +521,7 @@ export function StatementImportDialog({
           return <tr key={row.id} data-statement-row={row.id} className={`statement-row ${rowMode(row)}`}>
             <td><input className="statement-checkbox" type="checkbox" aria-label={`选择第 ${row.rowNumber} 行`} checked={row.selected} disabled={operationBusy || !row.selectable} onChange={(event) => toggleSelected(row, event.target.checked)} /></td>
             <td><div>{rowTime(row)}</div><small className="statement-muted">第 {row.rowNumber} 行 · {row.provider === 'ALIPAY' ? '支付宝' : '微信'}</small>{row.dateInput !== row.occurredAtText.slice(0, 10) && <small className="statement-muted">源时间：{row.occurredAtText}</small>}</td>
-            <td><label className="statement-row-input">商户<input value={row.merchantName} disabled={locked} onChange={(event) => updateDraft(row.id, { merchantName: event.target.value })} /></label></td>
+            <td><label className="statement-row-input">商户<textarea rows={2} value={row.merchantName} disabled={locked} onChange={(event) => updateDraft(row.id, { merchantName: event.target.value })} /></label></td>
             <td><label className="statement-row-input">金额<input inputMode="decimal" value={row.amountInput} disabled={locked} onChange={(event) => updateDraft(row.id, { amountInput: event.target.value })} /><select value={row.type ?? ''} disabled={locked} onChange={(event) => updateDraft(row.id, { type: event.target.value === 'INCOME' ? 'INCOME' : event.target.value === 'EXPENSE' ? 'EXPENSE' : null, typeTouched: true, categoryId: null, categoryTouched: true })}><option value="">待判断</option><option value="EXPENSE">支出</option><option value="INCOME">收入</option></select></label></td>
             <td><strong>{row.sourceCategory}</strong><div className="statement-muted">{row.description || '无商品说明'}{row.paymentMethod ? ` · ${row.paymentMethod}` : ''}</div>{row.incomeRule === 'YUEBAO_YIELD' && <small className="statement-yield-note">余额宝收益发放 · 已按收入识别</small>}</td>
             <td><div>{row.status}</div></td>
@@ -537,7 +529,7 @@ export function StatementImportDialog({
             <td><label className="statement-row-input">{row.type === 'INCOME' ? '收入分类' : row.type === 'EXPENSE' ? '支出分类' : '分类'}<select aria-label={`第 ${row.rowNumber} 行${row.type === 'INCOME' ? '收入' : row.type === 'EXPENSE' ? '支出' : ''}分类`} value={row.categoryId ?? ''} disabled={locked} onChange={(event) => updateDraft(row.id, { categoryId: event.target.value ? Number(event.target.value) : null, categoryTouched: true })}>
                 <option value="">{row.type === 'INCOME' ? '请选择收入分类' : row.type === 'EXPENSE' ? '请选择支出分类' : '先判断收入或支出'}</option>{typeCategories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
               </select><input type="date" value={row.dateInput} disabled={locked} onChange={(event) => updateDraft(row.id, { dateInput: event.target.value })} /></label></td>
-            <td><label className="statement-row-input">备注<input value={row.note} disabled={locked} onChange={(event) => updateDraft(row.id, { note: event.target.value })} /></label></td>
+            <td><label className="statement-row-input">备注<textarea rows={3} value={row.note} disabled={locked} onChange={(event) => updateDraft(row.id, { note: event.target.value })} /></label></td>
             <td>
               {row.existingMatches.length > 0 && <div><span className="statement-match-tag">{row.existingMatches.length} 条历史匹配</span><button type="button" className="small-button" disabled={operationBusy} onClick={(event) => openDetail(row.id, event.currentTarget)}>查看</button></div>}
               <div>{row.anomalies.map((anomaly, index) => <div key={`${row.id}:${anomaly.code}:${index}`} className="statement-anomaly-item">
@@ -555,27 +547,36 @@ export function StatementImportDialog({
     <section className="modal transaction-modal statement-import-dialog" role="dialog" aria-modal="true" aria-labelledby="statement-import-title" onMouseDown={(event) => event.stopPropagation()}>
       <header className="modal-header" inert={overlayOpen} aria-hidden={overlayOpen || undefined}><div><p className="eyebrow">{ledgerName}</p><h2 id="statement-import-title">导入账单</h2></div><button className="icon-button" aria-label="关闭账单导入" disabled={operationBusy} onClick={requestClose}>×</button></header>
       <div className="transaction-modal-content" inert={overlayOpen} aria-hidden={overlayOpen || undefined}>
-        <p className="statement-note">仅在浏览器本地解析支付宝 CSV 与微信 XLSX；不会上传整份账单。{AI_CATEGORY_MATCHING_ENABLED && '主动使用 AI 分类匹配时只发送去重后的分类名与收支类型，不发送金额、商户或备注。'}账单时间按中国时区（UTC+8）解释，并保留导出时分秒。</p>
+        <p className="statement-note statement-intro">本地解析支付宝 CSV／微信 XLSX，不上传原文件 · 中国时区（UTC+8）。支付宝请导出全部交易（含不计收支）。{AI_CATEGORY_MATCHING_ENABLED && 'AI 仅接收分类名和收支类型，不发送金额、商户或备注。'}</p>
         <div className="statement-toolbar">
           <div className="statement-actions">
             <label className="secondary statement-picker">选择账单<input key={fileSelection} type="file" accept=".csv,.xlsx" disabled={operationBusy} onChange={(event: ChangeEvent<HTMLInputElement>) => void parseChosenFile(event.target.files?.[0])} /></label>
-            <button className="secondary" disabled={operationBusy || !rows.length} onClick={() => { setCloseAfterDiscard(false); setDiscardRequested(true) }}>清空本次账单</button>
+            <button className="secondary" disabled={operationBusy || !rows.length} onClick={() => {
+              if (!remainingRows.length) { clearCurrentStatement(); return }
+              setCloseAfterDiscard(false)
+              setDiscardRequested(true)
+            }}>清空本次账单</button>
             <button className="secondary" disabled={operationBusy || existingLoading} onClick={retryExisting}>{existingState.error ? '重试读取现有账本' : '刷新已有记录'}</button>
           </div>
-          <span className="statement-muted">{existingLoading ? '正在读取现有记录与完整分类目录…' : operation === 'parsing' ? '正在本地解析账单…' : operation === 'saving' ? '正在分批保存…' : operation === 'refreshing' ? '正在刷新账本…' : parsed ? `${parsed.provider === 'ALIPAY' ? '支付宝' : '微信'} · ${parsed.fileName}` : '支持自动识别支付宝 CSV / 微信 XLSX'}</span>
+          <span className="statement-muted statement-current-file" title={parsed?.fileName}>{existingLoading ? '读取已有记录与分类…' : operation === 'parsing' ? '本地解析中…' : operation === 'saving' ? '分批保存中…' : operation === 'refreshing' ? '刷新账本中…' : parsed ? `${parsed.provider === 'ALIPAY' ? '支付宝' : '微信'} · ${parsed.fileName}` : '支持 CSV / XLSX'}</span>
         </div>
         {error && <p className="field-error" role="alert">{error}</p>}
-        {notice && <p className="statement-note" role="status">{notice}</p>}
-        {existingLoading && <p className="statement-note">读取现有账本完成前，仅可解析与审阅，不能保存。</p>}
+        {(notice || Boolean(parsed?.warnings.length)) && <div className="statement-feedback">
+          {notice && <p className="statement-note" role="status">{notice}</p>}
+          {Boolean(parsed?.warnings.length) && <details className="statement-parse-details"><summary>解析说明</summary>
+            <ul>{parsed?.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
+          </details>}
+        </div>}
         {existingState.error && <p className="field-error">现有记录或分类目录读取失败：{existingState.error}。为避免漏判重复或误用分类，保存已禁用；请重试读取。</p>}
-        {parsed?.warnings.map((warning, index) => <p className="statement-note" key={index}>{warning}</p>)}
         {rows.length > 0 && <>
           <div className="statement-summary">
-            <div><strong>{rows.length}</strong><div className="statement-muted">账单行</div></div>
-            <div><strong>{selected.length}</strong><div className="statement-muted">已勾选导入</div></div>
-            <div><strong>{rows.filter((row) => row.requiresReview && !row.excludedByDefault && !row.exactImported).length}</strong><div className="statement-muted">需人工复核</div></div>
-            <div><strong>{rows.filter((row) => row.excludedByDefault || row.exactImported).length}</strong><div className="statement-muted">默认排除</div></div>
+            <div><strong>{remainingRows.length}</strong><span className="statement-muted">待处理</span></div>
+            <div><strong>{selected.length}</strong><span className="statement-muted">已勾选</span></div>
+            <div><strong>{remainingRows.filter((row) => row.requiresReview && !row.excludedByDefault && !row.exactImported).length}</strong><span className="statement-muted">待复核</span></div>
+            <div><strong>{excludedCount}</strong><span className="statement-muted">默认排除</span></div>
+            {savedCount > 0 && <div><strong>{savedCount}</strong><span className="statement-muted">本次已保存</span></div>}
           </div>
+          {remainingRows.length > 0 ? <>
           <div className="statement-filters">
             <label>搜索<input aria-label="搜索账单行" value={filters.search} onChange={(event) => setFilters((current) => ({ ...current, search: event.target.value }))} placeholder="商户、来源分类、备注、状态" /></label>
             <label>起始日期<input type="date" aria-label="筛选起始日期" value={filters.dateFrom} onChange={(event) => setFilters((current) => ({ ...current, dateFrom: event.target.value }))} /></label>
@@ -584,13 +585,13 @@ export function StatementImportDialog({
               <option value="ALL">全部</option><option value="EXPENSE">支出</option><option value="INCOME">收入</option><option value="UNSET">待判断</option>
             </select></label>
             <label>状态<select aria-label="筛选状态" value={filters.status} onChange={(event) => setFilters((current) => ({ ...current, status: event.target.value as StatementQuickFilters['status'] }))}>
-              <option value="ALL">全部</option><option value="AUTO">自动可导</option><option value="REVIEW">需复核</option><option value="EXCLUDED">默认排除</option><option value="SELECTED">仅看已勾选</option><option value="SAVED">已保存</option><option value="CONFLICT">云端冲突</option><option value="UNKNOWN">结果待查</option>
+              <option value="ALL">全部</option><option value="AUTO">自动可导</option><option value="REVIEW">需复核</option><option value="EXCLUDED">默认排除</option><option value="SELECTED">仅看已勾选</option><option value="CONFLICT">云端冲突</option><option value="UNKNOWN">结果待查</option>
             </select></label>
             <label>来源分类<select aria-label="筛选来源分类" value={filters.sourceCategory} onChange={(event) => setFilters((current) => ({ ...current, sourceCategory: event.target.value }))}>
-              <option value="ALL">全部</option>{sourceCategoryOptions(rows).map((category) => <option key={category} value={category}>{category}</option>)}
+              <option value="ALL">全部</option>{sourceCategoryOptions(remainingRows).map((category) => <option key={category} value={category}>{category}</option>)}
             </select></label>
             <label>异常<select aria-label="筛选异常" value={filters.anomaly} onChange={(event) => setFilters((current) => ({ ...current, anomaly: event.target.value as StatementQuickFilters['anomaly'] }))}>
-              <option value="ALL">全部</option>{anomalyOptions(rows).map((code) => <option key={code} value={code}>{anomalyLabels[code]}</option>)}
+              <option value="ALL">全部</option>{anomalyOptions(remainingRows).map((code) => <option key={code} value={code}>{anomalyLabels[code]}</option>)}
             </select></label>
             <label>已有匹配<select aria-label="筛选已有匹配" value={filters.existing} onChange={(event) => setFilters((current) => ({ ...current, existing: event.target.value as StatementQuickFilters['existing'] }))}>
               <option value="ALL">全部</option><option value="NONE">无</option><option value="EXACT">稳定编号已存在</option><option value="DUPLICATE">同日同商户同金额候选</option>
@@ -642,6 +643,7 @@ export function StatementImportDialog({
             <p className="statement-muted">退款对冲、全额退款、已导入等记录单独列出，不参与上方全选。需要例外导入时请逐笔核对并勾选；稳定编号已存在的记录不能重复导入。</p>
             {renderTable(tables.excluded, true)}
           </section>}
+          </> : <p className="statement-note" role="status">本次账单已全部保存，可直接选择下一份账单。</p>}
         </>}
       </div>
       <footer className="modal-actions transaction-modal-actions" inert={overlayOpen} aria-hidden={overlayOpen || undefined}>
@@ -657,24 +659,15 @@ export function StatementImportDialog({
       </footer>
       {detailRow && !blockingPrompt && <div className="statement-overlay">
         <section className="statement-detail-layer" role="dialog" aria-modal="true" aria-label="已有记录比对">
-          <div className="statement-detail-header"><div><strong>已有记录比对</strong><p className="statement-muted">{detailRow.occurredAtText} · {detailRow.merchantName || detailRow.sourceCategory}</p></div><button ref={detailCloseButton} className="secondary" onClick={closeDetail}>返回表格</button></div>
+          <div className="statement-detail-header"><div><strong>已有记录比对</strong><p className="statement-muted">逐项核对本次账单与历史记录；不会覆盖或删除旧账。</p></div><button ref={detailCloseButton} className="secondary" onClick={closeDetail}>返回表格</button></div>
           <div className="statement-detail-body">
             {detailRow.anomalies.some((item) => item.code === 'SOURCE_FULLY_REFUNDED' || item.code === 'CONFIRMED_REFUND_OFFSET') && <div className="statement-warning-card">
               <strong>跳过导入不会回滚旧账</strong>
               <p className="statement-note">默认排除只是避免重复新增，不会修改、删除或冲销已经记录的历史账目。</p>
             </div>}
-            {detailRow.existingMatches.length === 0 && <p className="statement-note">未找到可直接展示的历史候选；这不代表会自动回滚旧账目，历史记录仍需人工核对。</p>}
-            {detailRow.existingMatches.map((item) => {
-              const detail = existingDetail(item, canViewIncome)
-              const recordedBy = transactionRecordedBySummary(item.transaction, true)
-              const hidden = item.transaction.type === 'INCOME' && !canViewIncome
-              return <article className="statement-existing-item" key={item.transaction.syncId}>
-                <div className="statement-existing-top"><strong>{detail.title}</strong><span>{detail.amount}</span></div>
-                <div>{detail.description}</div>
-                <div className="statement-muted">{hidden ? '收入明细仍受保护' : formatChinaTimestamp(item.transaction.date)}{recordedBy ? ` · 录入人：${recordedBy}` : ''}</div>
-                {hidden && <button type="button" className="secondary" onClick={() => void onRequestSensitive().catch((reason) => setError(importMessage(reason)))}>验证后查看收入明细</button>}
-              </article>
-            })}
+            <StatementMatchDetails key={detailRow.id} row={detailRow} dateLabel={rowTime(detailRow)}
+              categoryName={categories.find((category) => category.id === detailRow.categoryId)?.name ?? null}
+              canViewIncome={canViewIncome} onRequestSensitive={onRequestSensitive} getErrorMessage={importMessage} />
           </div>
         </section>
       </div>}

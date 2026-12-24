@@ -1,9 +1,10 @@
 import { isInventoryMonth } from './calculations'
-import { inventoryMinorUnits, inventoryMoneyPattern, normalizeInventoryMoney, validInventoryRate } from './money'
+import { inventoryMinorUnits, inventoryMoneyPattern, normalizeInventoryMoney, signedInventoryMinorUnits, validInventoryRate } from './money'
 import { adjacentInventoryMonth } from './presentation'
+import { normalizeInventoryNote } from './notes'
 import { normalizeStockPrice, normalizeStockShares, normalizeStockSymbol, stockMarketInfo, stockPositionValue } from './stocks'
 import {
-  INVENTORY_ASSET_CLASSES, INVENTORY_CHANNELS, INVENTORY_CURRENCIES, STOCK_MARKETS,
+  INVENTORY_ASSET_CLASSES, INVENTORY_CHANNELS, INVENTORY_CURRENCIES, INVENTORY_LENDING_DIRECTIONS, STOCK_MARKETS,
 } from './types'
 import type {
   InsurancePlan, InventoryEntry, InventoryEntryDraft, InventoryFxRates,
@@ -51,8 +52,12 @@ function period(value: unknown): string {
   return value
 }
 
+export function isInventoryPersonId(value: unknown): value is string {
+  return typeof value === 'string' && personId.test(value)
+}
+
 function person(value: unknown): string {
-  if (typeof value !== 'string' || !personId.test(value)) throw invalid()
+  if (!isInventoryPersonId(value)) throw invalid()
   return value
 }
 
@@ -80,9 +85,11 @@ export function parseInventoryDraft(value: unknown): InventoryEntryDraft {
   const draft: InventoryEntryDraft = {
     personId: person(data.personId),
     name: text(data.name),
+    note: data.note === undefined ? null : normalizeInventoryNote(data.note),
     channelType: choice(data.channelType, INVENTORY_CHANNELS),
     channelName: text(data.channelName),
     assetClass: choice(data.assetClass, INVENTORY_ASSET_CLASSES),
+    lendingDirection: data.lendingDirection == null ? null : choice(data.lendingDirection, INVENTORY_LENDING_DIRECTIONS),
     currency: choice(data.currency, INVENTORY_CURRENCIES),
     balance: data.balance === null ? null : money(data.balance),
     insurance: parseInsurancePlan(data.insurance),
@@ -90,6 +97,7 @@ export function parseInventoryDraft(value: unknown): InventoryEntryDraft {
   }
   if ((draft.channelType === 'INSURANCE' && draft.assetClass !== 'INVESTMENT') ||
     (draft.insurance && draft.channelType !== 'INSURANCE')) throw invalid()
+  if ((draft.assetClass === 'LENDING') !== (draft.lendingDirection !== null)) throw invalid()
   if (draft.position && (draft.channelType !== 'BROKER' || draft.assetClass !== 'INVESTMENT'
     || draft.currency !== stockMarketInfo[draft.position.market].currency)) throw invalid()
   return draft
@@ -177,11 +185,12 @@ export function inventoryHistoryMonths(month: string) {
 export function parseInventoryHistory(value: unknown, ledgerId: string, month: string): InventoryHistory {
   const data = object(value)
   const months = inventoryHistoryMonths(month)
-  if (data.ledgerId !== ledgerId || data.month !== month || !Array.isArray(data.points) || data.points.length !== months.length) throw invalid()
+  if (data.ledgerId !== ledgerId || data.month !== month || data.groupBy !== 'CHANNEL' ||
+    !Array.isArray(data.points) || data.points.length !== months.length) throw invalid()
   const points = data.points.map((value, index) => {
     const point = object(value)
     if (point.month !== months[index] || !Array.isArray(point.participants) || point.participants.length > 1000 ||
-      !Array.isArray(point.groups) || point.groups.length > 9000) throw invalid()
+      !Array.isArray(point.groups) || point.groups.length > 54000) throw invalid()
     const participants = point.participants.map(person)
     const ids = new Set(participants)
     if (ids.size !== participants.length) throw invalid()
@@ -191,25 +200,30 @@ export function parseInventoryHistory(value: unknown, ledgerId: string, month: s
       const personId = person(group.personId)
       const assetClass = choice(group.assetClass, INVENTORY_ASSET_CLASSES)
       const currency = choice(group.currency, INVENTORY_CURRENCIES)
+      const channelType = choice(group.channelType, INVENTORY_CHANNELS)
       const count = integer(group.count, 0)
       const confirmed = integer(group.confirmed, 0, count)
       const carried = integer(group.carried, 0, count)
       const unvalued = integer(group.unvalued, 0, count)
-      const key = `${personId}:${assetClass}:${currency}`
+      const key = `${personId}:${assetClass}:${currency}:${channelType}`
       if (!ids.has(personId) || keys.has(key) || confirmed + carried !== count) throw invalid()
       keys.add(key)
       const total = group.total === null ? null : text(group.total, 24)
-      if (total !== null && !/^(?:0|[1-9]\d{0,19})\.\d{2}$/.test(total)) throw invalid()
+      if (total !== null && (!/^-?(?:0|[1-9]\d{0,19})\.\d{2}$/.test(total) ||
+        (total.startsWith('-') && assetClass !== 'LENDING'))) throw invalid()
       if ((count > 0 && unvalued === count) !== (total === null)) throw invalid()
       if (!Array.isArray(group.values) || group.values.length > 2000 || group.values.length !== count - unvalued) throw invalid()
-      const values = group.values.map(money)
-      const sum = values.reduce((result, value) => result + inventoryMinorUnits(value), 0n)
+      const values = group.values.map((value) => {
+        if (assetClass === 'LENDING' && typeof value === 'string' && value.startsWith('-')) return `-${money(value.slice(1))}`
+        return money(value)
+      })
+      const sum = values.reduce((result, value) => result + signedInventoryMinorUnits(value), 0n)
       if (total !== null && sum !== BigInt(total.replace('.', ''))) throw invalid()
-      return { personId, assetClass, currency, total, values, count, confirmed, carried, unvalued }
+      return { personId, assetClass, currency, channelType, total, values, count, confirmed, carried, unvalued }
     })
     return { month: months[index], participants, groups }
   })
-  return { ledgerId, month, points }
+  return { ledgerId, month, groupBy: 'CHANNEL', points }
 }
 export function parseInventorySnapshot(value: unknown, ledgerId: string, month: string): InventorySnapshot {
   const data = object(value)

@@ -98,10 +98,13 @@ export function matchStatementCategories(
         ? { ...base, categoryId: category.id, reason: 'manual' }
         : { ...base, reason: 'unavailable' }
     }
-    if (source.incomeRule === 'YUEBAO_YIELD' && type === 'INCOME') {
-      const candidates = catalog.get(catalogKey('INCOME', '理财')) ?? []
+    const preferredIncomeCategory = type !== 'INCOME' ? null
+      : source.incomeRule === 'YUEBAO_YIELD' ? '理财'
+        : source.provider === 'WECHAT' && normalizedName(source.sourceCategory) === '微信红包' ? '红包' : null
+    if (preferredIncomeCategory) {
+      const candidates = catalog.get(catalogKey('INCOME', preferredIncomeCategory)) ?? []
       return candidates.length === 1
-        ? { ...base, categoryId: candidates[0].id, reason: 'yuebao-yield' }
+        ? { ...base, categoryId: candidates[0].id, reason: source.incomeRule === 'YUEBAO_YIELD' ? 'yuebao-yield' : 'alias' }
         : { ...base, reason: candidates.length ? 'ambiguous' : 'unmatched' }
     }
     if (!normalizedName(source.sourceCategory) || source.sourceCategory === '未提供') return { ...base, reason: 'unmatched' }

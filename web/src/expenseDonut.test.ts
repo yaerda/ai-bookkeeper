@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { donutGeometry, donutSegmentPath, expenseDonutLabels, expenseDonutSegments } from './expenseDonut'
+import { categoryDonutSegments, donutGeometry, donutSegmentPath, expenseDonutLabels, expenseDonutSegments } from './expenseDonut'
 import type { CategorySummary } from './calculations'
 
 function summary(name: string, amount: number, total = 100): CategorySummary {
@@ -35,6 +35,18 @@ describe('expense category donut', () => {
       { categoryName: '餐饮', categoryColor: '#00FF00', type: 'EXPENSE', deletedAt: 1 },
     ])
     expect(segments[0].color).toBe('#52683e')
+  })
+
+  it('uses only income catalog and snapshot colors in income mode', () => {
+    const segments = categoryDonutSegments([summary('其他', 60), summary('旧收入', 40)], [
+      { name: '其他', type: 'EXPENSE', color: '#FF0000' },
+      { name: '其他', type: 'INCOME', color: '#009688' },
+    ], [
+      { categoryName: '其他', categoryColor: '#AABBCC', type: 'INCOME', deletedAt: null },
+      { categoryName: '旧收入', categoryColor: '#654321', type: 'INCOME', deletedAt: null },
+      { categoryName: '旧收入', categoryColor: '#FF0000', type: 'EXPENSE', deletedAt: null },
+    ], 'INCOME')
+    expect(segments.map((segment) => segment.color)).toEqual(['#009688', '#654321'])
   })
 
   it('keeps every category rather than silently dropping categories after the sixth', () => {

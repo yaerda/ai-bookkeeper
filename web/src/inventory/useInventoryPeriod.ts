@@ -6,6 +6,10 @@ export function useInventoryPeriod(holdCurrentView: boolean) {
   const [automaticMonth, setAutomaticMonth] = useState(currentInventoryMonth)
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null)
   const refresh = useCallback(() => setAutomaticMonth(currentInventoryMonth()), [])
+  const reset = useCallback(() => {
+    setAutomaticMonth(currentInventoryMonth())
+    setSelectedMonth(null)
+  }, [])
   const select = useCallback((month: string) => {
     if (!isInventoryMonth(month)) throw new Error('请选择有效的盘点月份')
     const current = currentInventoryMonth()
@@ -25,5 +29,5 @@ export function useInventoryPeriod(holdCurrentView: boolean) {
       document.removeEventListener('visibilitychange', update)
     }
   }, [holdCurrentView, refresh])
-  return { month: selectedMonth ?? automaticMonth, select, refresh }
+  return { month: selectedMonth ?? automaticMonth, select, refresh, reset }
 }

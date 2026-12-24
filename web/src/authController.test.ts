@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  EventType, InteractionRequiredAuthError,
+  CacheLookupPolicy, EventType, InteractionRequiredAuthError,
   type AccountInfo, type AuthenticationResult, type EventMessage,
 } from '@azure/msal-browser'
 import { AuthServiceError, createAuthController, type AuthClient } from './authController'
-import { AuthStorageError, type AuthStorage } from './authStorage'
+import { AuthStorageError, REMEMBERED_LOGIN_MS, type AuthStorage, type RememberedLoginState } from './authStorage'
 
 const account: AccountInfo = {
   homeAccountId: 'account-a', localAccountId: 'local-a', tenantId: 'fixture-tenant',
@@ -80,19 +80,28 @@ function mockStorage(remember = false) {
   let onCacheChange = () => {}
   let onLogout = () => {}
   let remembered = remember
+  let session: RememberedLoginState = { status: 'missing' }
+  let silentRecovery = false
   const cleanup = vi.fn()
   const storage = {
     get remembered() { return remembered },
+    get rememberedSession() { return session },
+    set rememberedSession(value: RememberedLoginState) { session = value },
     readRememberDevice: vi.fn(() => remembered),
-    saveRememberDevice: vi.fn((value: boolean) => { remembered = value }),
+    saveRememberDevice: vi.fn((value: boolean) => { remembered = value; if (!value) session = { status: 'missing' } }),
     assertAvailable: vi.fn((_remember: boolean) => {}),
+    readRememberedSession: vi.fn(() => session),
+    saveRememberedSession: vi.fn((user: AccountInfo) => { session = { status: 'active', account: user, expiresAt: Date.now() + REMEMBERED_LOGIN_MS } }),
+    clearRememberedSession: vi.fn(() => { session = { status: 'expired' } }),
+    beginSilentRecovery: vi.fn(() => { if (silentRecovery) return false; silentRecovery = true; return true }),
+    clearSilentRecovery: vi.fn(() => { silentRecovery = false }),
     cleanup,
     subscribe: vi.fn<AuthStorage['subscribe']>((cache, logout) => {
       onCacheChange = cache
       onLogout = logout
       return cleanup
     }),
-    broadcastLogout: vi.fn(),
+    broadcastLogout: vi.fn(() => { session = { status: 'expired' }; silentRecovery = false }),
     cacheChanged: () => onCacheChange(),
     signedOutElsewhere: () => onLogout(),
   }
@@ -110,6 +119,171 @@ function setup(clients = [mockClient()], storage = mockStorage(), configurationE
   disposals.push(controller.dispose)
   return { controller, createClient, onClientChange, storage, client: clients[0] }
 }
+
+describe('30-day remembered-device restoration', () => {
+  function rememberedStorage() {
+    const storage = mockStorage(true)
+    storage.rememberedSession = { status: 'active', account, expiresAt: Date.now() + REMEMBERED_LOGIN_MS }
+    return storage
+  }
+
+  it('restores a remembered identity through prompt-free top-level SSO when the browser cache has disappeared', async () => {
+    const storage = rememberedStorage()
+    const client = mockClient([])
+    const { controller } = setup([client], storage)
+    await controller.initializeAuth()
+    expect(client.loginRedirect).toHaveBeenCalledWith(expect.objectContaining({ loginHint: account.username, prompt: 'none' }))
+    expect(controller.getAuthSnapshot()).toMatchObject({ phase: 'loading', account: null })
+    expect(storage.saveRememberedSession).not.toHaveBeenCalled()
+    const returned = mockClient()
+    returned.handleRedirectPromise.mockResolvedValue({ ...result(), state: client.loginRedirect.mock.calls[0][0]?.state })
+    const restored = setup([returned], storage).controller
+    await restored.initializeAuth()
+    expect(restored.getAuthSnapshot()).toMatchObject({ phase: 'ready', account })
+    expect(storage.saveRememberedSession).toHaveBeenCalledWith(account)
+  })
+
+  it('validates a remembered cached identity with a real silent token request before restoring the workspace', async () => {
+    const storage = rememberedStorage()
+    const client = mockClient()
+    const pending = deferred<AuthenticationResult>()
+    client.acquireTokenSilent.mockReturnValue(pending.promise)
+    const { controller } = setup([client], storage)
+    const restoring = controller.initializeAuth()
+    await vi.waitFor(() => expect(client.acquireTokenSilent).toHaveBeenCalledOnce())
+    expect(controller.getAuthSnapshot().phase).toBe('loading')
+    expect(storage.saveRememberedSession).not.toHaveBeenCalled()
+    pending.resolve(result())
+    await restoring
+    expect(controller.getAuthSnapshot()).toMatchObject({ phase: 'ready', account })
+    expect(storage.saveRememberedSession).toHaveBeenCalledOnce()
+  })
+
+  it('uses at most one prompt-free top-level recovery if browser iframe SSO is unavailable', async () => {
+    const storage = rememberedStorage()
+    const first = mockClient([])
+    const controller = setup([first], storage).controller
+    await controller.initializeAuth()
+    expect(first.loginRedirect).toHaveBeenCalledWith(expect.objectContaining({
+      loginHint: account.username, prompt: 'none', scopes: ['openid', 'profile', 'email', scope],
+      state: expect.stringContaining('aibookkeeper-remembered:'),
+    }))
+    expect(controller.getAuthSnapshot()).toMatchObject({ phase: 'loading', account: null })
+    const second = mockClient([])
+    const reloaded = setup([second], storage).controller
+    await expect(reloaded.initializeAuth()).rejects.toMatchObject({ code: 'interaction' })
+    expect(second.loginRedirect).not.toHaveBeenCalled()
+    expect(reloaded.getAuthSnapshot().account).toBeNull()
+  })
+
+  it('binds the automatic redirect response to the remembered account rather than silently accepting another user', async () => {
+    const storage = rememberedStorage()
+    const first = mockClient([])
+    await setup([first], storage).controller.initializeAuth()
+    const state = first.loginRedirect.mock.calls[0][0]?.state
+    const wrong = mockClient([otherAccount], otherAccount)
+    wrong.handleRedirectPromise.mockResolvedValue({ ...result(otherAccount), state })
+    const controller = setup([wrong], storage).controller
+    await expect(controller.initializeAuth()).rejects.toMatchObject({ code: 'changed' })
+    expect(controller.getAuthSnapshot().account).toBeNull()
+    const correct = mockClient()
+    correct.handleRedirectPromise.mockResolvedValue({ ...result(), state })
+    await setup([correct], storage).controller.initializeAuth()
+    expect(storage.clearSilentRecovery).toHaveBeenCalled()
+    expect(storage.saveRememberedSession).toHaveBeenLastCalledWith(account)
+  })
+
+  it('rejects an automatic redirect response after logout even across a new page/controller', async () => {
+    const storage = rememberedStorage()
+    const first = mockClient([])
+    await setup([first], storage).controller.initializeAuth()
+    const state = first.loginRedirect.mock.calls[0][0]?.state
+    storage.clearRememberedSession()
+    const returned = mockClient()
+    returned.handleRedirectPromise.mockResolvedValue({ ...result(), state })
+    const controller = setup([returned], storage).controller
+    await expect(controller.initializeAuth()).rejects.toMatchObject({ code: 'changed' })
+    expect(returned.active).toBeNull()
+    expect(controller.getAuthSnapshot().account).toBeNull()
+    expect(storage.saveRememberedSession).not.toHaveBeenCalled()
+  })
+
+  it('does not revive an expired local period or extend it after a failed Microsoft request', async () => {
+    const expired = rememberedStorage()
+    expired.rememberedSession = { status: 'expired' }
+    const client = mockClient()
+    const controller = setup([client], expired).controller
+    await controller.initializeAuth()
+    expect(controller.getAuthSnapshot().account).toBeNull()
+    expect(client.acquireTokenSilent).not.toHaveBeenCalled()
+    expect(expired.saveRememberedSession).not.toHaveBeenCalled()
+    const denied = rememberedStorage()
+    const offline = mockClient()
+    offline.acquireTokenSilent.mockRejectedValue(new TypeError('offline'))
+    const failed = setup([offline], denied).controller
+    await expect(failed.initializeAuth()).rejects.toBeInstanceOf(AuthServiceError)
+    expect(denied.saveRememberedSession).not.toHaveBeenCalled()
+    expect(offline.loginRedirect).not.toHaveBeenCalled()
+  })
+
+  it('expires an active remembered tab on recheck and prevents cached tokens from bypassing the local boundary', async () => {
+    const storage = rememberedStorage()
+    const { controller, client } = setup([mockClient()], storage)
+    await controller.initializeAuth()
+    client.acquireTokenSilent.mockClear()
+    storage.rememberedSession = { status: 'expired' }
+    storage.cacheChanged()
+    expect(controller.getAuthSnapshot().account).toBeNull()
+    await expect(controller.getAccessToken(account)).rejects.toMatchObject({ code: 'changed' })
+    expect(client.acquireTokenSilent).not.toHaveBeenCalled()
+  })
+
+  it('cannot restore a remembered identity after a cross-tab logout overtakes SSO', async () => {
+    const storage = rememberedStorage()
+    const client = mockClient([])
+    const pending = deferred<void>()
+    client.loginRedirect.mockReturnValue(pending.promise)
+    const controller = setup([client], storage).controller
+    const restoring = controller.initializeAuth()
+    const rejected = expect(restoring).rejects.toMatchObject({ code: 'changed' })
+    await vi.waitFor(() => expect(client.loginRedirect).toHaveBeenCalledOnce())
+    storage.signedOutElsewhere()
+    pending.resolve(undefined)
+    await rejected
+    expect(controller.getAuthSnapshot().account).toBeNull()
+    expect(storage.saveRememberedSession).not.toHaveBeenCalled()
+  })
+
+  it('renews an expired remembered token through a single prompt-free redirect without sending an API token first', async () => {
+    const storage = rememberedStorage()
+    const client = mockClient()
+    const controller = setup([client], storage).controller
+    await controller.initializeAuth()
+    client.acquireTokenSilent.mockRejectedValue(new InteractionRequiredAuthError('login_required'))
+    const first = controller.getAccessToken(account)
+    expect(controller.getAccessToken(account)).toBe(first)
+    await expect(first).rejects.toMatchObject({ code: 'busy' })
+    expect(client.acquireTokenRedirect).toHaveBeenCalledOnce()
+    expect(client.acquireTokenRedirect).toHaveBeenCalledWith(expect.objectContaining({ account, scopes: [scope], prompt: 'none' }))
+    expect(controller.getAuthSnapshot().phase).toBe('loading')
+    expect(client.logoutRedirect).not.toHaveBeenCalled()
+  })
+
+  it('never promotes server-rejected tokens or explicit retries into an automatic remembered redirect', async () => {
+    const storage = rememberedStorage()
+    const client = mockClient()
+    const controller = setup([client], storage).controller
+    await controller.initializeAuth()
+    controller.notifyApiUnauthorized(controller.getAuthSnapshot())
+    client.acquireTokenSilent.mockRejectedValue(new InteractionRequiredAuthError('login_required'))
+    await expect(controller.retryAuthentication()).rejects.toMatchObject({ code: 'interaction' })
+    expect(client.acquireTokenSilent).toHaveBeenLastCalledWith({
+      account, scopes: [scope], forceRefresh: true, cacheLookupPolicy: CacheLookupPolicy.RefreshToken,
+    })
+    expect(client.acquireTokenRedirect).not.toHaveBeenCalled()
+    expect(client.loginRedirect).not.toHaveBeenCalled()
+  })
+})
 
 describe('auth initialization and account events', () => {
   it('coalesces initialization, awaits redirects and preserves the selected account rather than the first cache entry', async () => {

@@ -7,6 +7,21 @@ const sample = {} as Transaction
 afterEach(() => vi.unstubAllGlobals())
 
 describe('API authorization and permission boundaries', () => {
+  it('updates client write permissions without replacing the client or weakening viewer checks', async () => {
+    const token = vi.fn(async () => 'fixture-token')
+    const fetchMock = vi.fn(async () => Response.json({}))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', token)
+    api.setRole('OWNER')
+    await api.push([sample], 'ledger')
+    api.setRole('VIEWER')
+    await expect(api.push([sample], 'ledger')).rejects.toThrow('VIEWER_PERMISSION_DENIED')
+    api.setRole('EDITOR')
+    await api.push([sample], 'ledger')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(token).toHaveBeenCalledTimes(2)
+  })
+
   it('reads every sync page and keeps the latest version without duplicate rows', async () => {
     const first = { ...sample, syncId: 'first', serverVersion: 1, amount: 10 }
     const oldSecond = { ...sample, syncId: 'second', serverVersion: 2, amount: 20 }

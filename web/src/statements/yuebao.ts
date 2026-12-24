@@ -5,10 +5,6 @@ const month = '(?:1[0-2]|0?[1-9])'
 const day = '(?:3[01]|[12]\\d|0?[1-9])'
 const earningDate = new RegExp(`(^|\\D)${year}(?:[./-]${month}[./-]${day}|年${month}月${day}日?|(?:0[1-9]|1[0-2])(?:3[01]|[12]\\d|0[1-9]))(?!\\d)`, 'gu')
 
-function normalizedText(value: string | null | undefined) {
-  return (value ?? '').normalize('NFKC').replace(/[\s\p{Cf}]/gu, '').replace(/[‐‑‒–—]/gu, '-')
-}
-
 function label(value: string | null | undefined) {
   // Normalize only the comparison label; raw source fields and stable-ID inputs stay unchanged.
   return normalizedText(value).replace(earningDate, '$1').replace(/[-.:/()[\]【】"'‘’“”]/gu, '')
@@ -33,3 +29,8 @@ export function isYuebaoYield(source: {
 export function isSettledYuebaoYield(status: string) {
   return settledStatuses.has(normalizedText(status))
 }
+
+export function isYuebaoAutoTransfer(description: string | null) {
+  return /^余额宝[-:]*自动转入$/u.test(normalizedText(description))
+}
+import { normalizeStatementLabel as normalizedText } from './text'

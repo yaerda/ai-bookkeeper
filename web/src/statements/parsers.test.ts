@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
+import type { LedgerCategory } from '../types'
 import { parseStatementFile } from './adapters'
+import { freezeSelection, materializeReviewRows } from './model'
 import { parseXlsxRows } from './xlsx'
 
 const gb18030AlipayBytes = new Uint8Array([35,32,203,181,195,247,10,189,187,210,215,202,177,188,228,44,189,187,210,215,183,214,192,224,44,189,187,210,215,182,212,183,189,44,182,212,183,189,213,203,186,197,44,201,204,198,183,203,181,195,247,44,202,213,47,214,167,44,189,240,182,238,44,202,213,47,184,182,191,238,183,189,202,189,44,189,187,210,215,215,180,204,172,44,189,187,210,215,182,169,181,165,186,197,44,201,204,188,210,182,169,181,165,186,197,44,177,184,215,162,44,10,50,48,50,54,45,48,57,45,48,49,32,48,56,58,51,48,58,48,48,44,178,205,210,251,44,209,249,192,253,201,204,187,167,44,122,104,102,117,64,101,120,97,109,112,108,101,44,209,221,202,190,201,204,198,183,44,214,167,179,246,44,49,50,46,51,48,44,187,168,223,194,44,189,187,210,215,185,216,177,213,44,65,76,73,45,48,48,49,44,77,45,48,48,49,44,186,172,197,163,10,50,48,50,54,45,48,57,45,48,50,32,48,57,58,49,53,58,48,48,44,203,181,195,247,44,209,249,192,253,201,204,187,167,44,122,104,102,117,64,101,120,97,109,112,108,101,44,209,221,202,190,201,204,198,183,44,178,187,188,198,202,213,214,167,44,49,50,46,51,48,44,187,168,223,194,44,205,203,191,238,179,201,185,166,44,65,76,73,45,48,48,50,44,77,45,48,48,49,44,205,203,191,238])
@@ -106,6 +108,37 @@ describe('statement adapters', () => {
     const ascii = await parseStatementFile(new File([workbookBytes('已退款(¥5.00)')], 'wechat.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'ledger-a')
     expect(ascii.rows[0].anomalies.some((item) => item.code === 'PARTIAL_REFUND')).toBe(true)
     await expect(parseStatementFile(new File([workbookBytes('已退款¥5.00', 9)], 'wechat.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'ledger-a')).rejects.toThrow('shared string')
+  })
+
+  it('maps a parsed WeChat red-packet income into the existing income category', async () => {
+    const entries = unzipSync(workbookBytes('已存入零钱'))
+    entries['xl/worksheets/sheet1.xml'] = strToU8(strFromU8(entries['xl/worksheets/sheet1.xml'])
+      .replace('<t>扫码支付</t>', '<t>微信红包</t>').replace('<t>支出</t>', '<t>收入</t>'))
+    const parsed = await parseStatementFile(new File([zipSync(entries)], 'wechat.xlsx'), 'ledger-a')
+    const catalog: LedgerCategory[] = [
+      { id: 42, name: '红包', type: 'INCOME', icon: 'gift', color: '#123456', sortOrder: 1, isSystem: true },
+      { id: 43, name: '红包', type: 'EXPENSE', icon: 'tag', color: '#654321', sortOrder: 1, isSystem: false },
+    ]
+    const rows = materializeReviewRows(parsed, catalog, [], {})
+    expect(rows[0]).toMatchObject({ sourceCategory: '微信红包', type: 'INCOME', categoryId: 42, selected: true, requiresReview: false })
+    expect(freezeSelection(rows, catalog).transactions[0]).toMatchObject({ type: 'INCOME', categoryId: 42, categoryName: '红包', amount: 23.5, projectIds: [] })
+  })
+
+  it('also excludes confirmed zero-amount WeChat rows without removing them', async () => {
+    const entries = unzipSync(workbookBytes('支付成功'))
+    entries['xl/worksheets/sheet1.xml'] = strToU8(strFromU8(entries['xl/worksheets/sheet1.xml']).replace('<v>23.5</v>', '<v>0</v>'))
+    const parsed = await parseStatementFile(new File([zipSync(entries)], 'wechat.xlsx'), 'ledger-a')
+    expect(parsed.rows).toHaveLength(1)
+    expect(parsed.rows[0]).toMatchObject({ amountMinor: 0n, direction: 'EXPENSE', status: '支付成功' })
+    expect(parsed.rows[0].anomalies).toContainEqual(expect.objectContaining({ code: 'ZERO_AMOUNT', severity: 'excluded' }))
+  })
+
+  it('does not apply the Alipay auto-transfer description rule to WeChat rows', async () => {
+    const entries = unzipSync(workbookBytes('支付成功'))
+    entries['xl/worksheets/sheet1.xml'] = strToU8(strFromU8(entries['xl/worksheets/sheet1.xml']).replace('<t>咖啡</t>', '<t>余额宝-自动转入</t>'))
+    const parsed = await parseStatementFile(new File([zipSync(entries)], 'wechat.xlsx'), 'ledger-a')
+    expect(parsed.rows[0].description).toBe('余额宝-自动转入')
+    expect(parsed.rows[0].anomalies.some((item) => item.code === 'YUEBAO_AUTO_TRANSFER')).toBe(false)
   })
 
   it.each(['支付失败', '已关闭', '正在处理中', ''])('requires review for unsupported WeChat status %s', async (status) => {

@@ -1,3 +1,7 @@
+export function normalizeStatementLabel(value: string | null | undefined) {
+  return (value ?? '').normalize('NFKC').replace(/[\s\p{Cf}]/gu, '').replace(/[‐‑‒–—]/gu, '-')
+}
+
 export function nonBlank(value: string | null | undefined) {
   if (typeof value !== 'string') return null
   const normalized = value.replace(/\s+/g, ' ').trim()

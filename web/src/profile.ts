@@ -46,7 +46,7 @@ export function parseAccountProfile(value: unknown): AccountProfile {
 
 export function profileErrorMessage(reason: unknown) {
   if (reason && typeof reason === 'object' && 'status' in reason) {
-    if (reason.status === 401) return '登录需要更新，请选择“继续登录”恢复，无需先退出'
+    if (reason.status === 401) return '登录需要更新，请重新登录，无需先退出账号'
     if (reason.status === 409) return '名称已在其他设备更改，请重新读取云端名称后再修改'
     if (typeof reason.status === 'number' && reason.status >= 500) return '云端资料暂时不可用，请稍后重试'
   }

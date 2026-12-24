@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { AuthStorageError, createBrowserAuthStorage, REMEMBER_DEVICE_KEY } from './authStorage'
+import { AuthStorageError, createBrowserAuthStorage, REMEMBER_DEVICE_KEY, REMEMBERED_LOGIN_MS, REMEMBERED_SESSION_KEY } from './authStorage'
 
 function memoryStorage() {
   const values = new Map<string, string>()
@@ -27,6 +27,65 @@ function fakeBrowser() {
 }
 
 describe('non-secret auth persistence preference', () => {
+  it('keeps only a non-token account hint for exactly 30 days and removes it at the boundary', () => {
+    const { browser, localStorage } = fakeBrowser()
+    let now = Date.parse('2026-10-17T00:00:00Z')
+    const storage = createBrowserAuthStorage(browser, () => now)
+    const account = {
+      homeAccountId: 'home', localAccountId: 'local', tenantId: 'tenant', environment: 'fixture.ciamlogin.com',
+      username: 'fixture@example.invalid', name: 'Not persisted', idTokenClaims: { sid: 'not-persisted' },
+    }
+    storage.saveRememberDevice(true)
+    storage.saveRememberedSession(account)
+    const saved = JSON.parse(localStorage.getItem(REMEMBERED_SESSION_KEY)!)
+    expect(saved.expiresAt - saved.verifiedAt).toBe(30 * 24 * 60 * 60 * 1000)
+    expect(saved.account).toEqual({
+      homeAccountId: 'home', localAccountId: 'local', tenantId: 'tenant', environment: 'fixture.ciamlogin.com',
+      username: 'fixture@example.invalid',
+    })
+    expect(localStorage.getItem(REMEMBERED_SESSION_KEY)).not.toContain('not-persisted')
+    now += REMEMBERED_LOGIN_MS - 1
+    expect(storage.readRememberedSession().status).toBe('active')
+    now++
+    expect(storage.readRememberedSession()).toEqual({ status: 'expired' })
+    expect(JSON.parse(localStorage.getItem(REMEMBERED_SESSION_KEY)!)).toEqual({ expired: true })
+    expect(storage.readRememberedSession()).toEqual({ status: 'expired' })
+  })
+
+  it('refreshes the 30-day hint only when explicitly told a verified authentication succeeded', () => {
+    const { browser, localStorage } = fakeBrowser()
+    let now = Date.parse('2026-10-17T00:00:00Z')
+    const storage = createBrowserAuthStorage(browser, () => now)
+    const account = { homeAccountId: 'home', localAccountId: 'local', tenantId: 'tenant', environment: 'fixture', username: 'fixture' }
+    storage.saveRememberDevice(true)
+    storage.saveRememberedSession(account)
+    const first = localStorage.getItem(REMEMBERED_SESSION_KEY)
+    now += 86400000
+    storage.readRememberedSession()
+    expect(localStorage.getItem(REMEMBERED_SESSION_KEY)).toBe(first)
+    storage.saveRememberedSession(account)
+    expect(JSON.parse(localStorage.getItem(REMEMBERED_SESSION_KEY)!).expiresAt).toBe(now + REMEMBERED_LOGIN_MS)
+    storage.saveRememberDevice(false)
+    expect(storage.readRememberedSession()).toEqual({ status: 'missing' })
+  })
+
+  it('fails closed for corrupted/extended retention data and bounds silent redirect attempts per tab', () => {
+    const { browser, localStorage, sessionStorage } = fakeBrowser()
+    const now = Date.parse('2026-10-17T00:00:00Z')
+    const storage = createBrowserAuthStorage(browser, () => now)
+    for (const value of ['broken', '{}', JSON.stringify({ account: {}, verifiedAt: now, expiresAt: now + REMEMBERED_LOGIN_MS * 2 })]) {
+      localStorage.values.set(REMEMBERED_SESSION_KEY, value)
+      expect(storage.readRememberedSession()).toEqual({ status: 'expired' })
+    }
+    expect(storage.beginSilentRecovery()).toBe(true)
+    expect(storage.beginSilentRecovery()).toBe(false)
+    expect([...sessionStorage.values.values()]).toEqual(['1'])
+    storage.clearSilentRecovery()
+    expect(storage.beginSilentRecovery()).toBe(true)
+    storage.broadcastLogout()
+    expect(sessionStorage.length).toBe(0)
+  })
+
   it('defaults to false and persists only an explicit boolean preference', () => {
     const { browser, localStorage, sessionStorage } = fakeBrowser()
     const storage = createBrowserAuthStorage(browser)
@@ -89,8 +148,9 @@ describe('non-secret auth persistence preference', () => {
     const cleanup = storage.subscribe(changed, logout)
     storage.saveRememberDevice(false)
     storage.broadcastLogout()
-    const signalKey = localStorage.setItem.mock.calls[1][0]
-    expect([...localStorage.values]).toEqual([[REMEMBER_DEVICE_KEY, 'false']])
+    const signalKey = localStorage.setItem.mock.calls.at(-1)![0]
+    expect(localStorage.getItem(REMEMBER_DEVICE_KEY)).toBe('false')
+    expect(JSON.parse(localStorage.getItem(REMEMBERED_SESSION_KEY)!)).toEqual({ expired: true })
     listeners.get('storage')!({ key: signalKey, newValue: 'synthetic-signal' } as StorageEvent)
     expect(logout).toHaveBeenCalledOnce()
     listeners.get('storage')!({ key: null, newValue: null } as StorageEvent)

@@ -1,4 +1,4 @@
-import type { InventoryCurrency, InventoryFxRates } from './types'
+import type { InventoryCurrency, InventoryFxRates, InventoryLendingDirection } from './types'
 
 const inputPattern = /^\d{1,14}(?:\.\d{0,2})?$/
 export const inventoryMoneyPattern = /^(?:0|[1-9]\d{0,13})(?:\.\d{1,2})?$/
@@ -16,6 +16,15 @@ export function inventoryMinorUnits(value: string): bigint {
   if (!inventoryMoneyPattern.test(value)) throw new Error('盘点金额格式无效')
   const [whole, fraction = ''] = value.split('.')
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
+}
+
+export function signedInventoryMinorUnits(value: string): bigint {
+  return value.startsWith('-') ? -inventoryMinorUnits(value.slice(1)) : inventoryMinorUnits(value)
+}
+
+export function inventoryBalanceMinor(value: string, direction: InventoryLendingDirection | null): bigint {
+  const amount = inventoryMinorUnits(value)
+  return direction === 'BORROWED' ? -amount : amount
 }
 
 export function formatInventoryMoney(value: bigint | string, currency: InventoryCurrency): string {
@@ -53,8 +62,12 @@ export function convertInventoryMinor(
 ): bigint {
   if (from === to || amount === 0n) return amount
   if (!rates) throw new Error('汇率暂不可用，请使用原币显示或重试')
-  const source = rateFraction(rates.rates[from])
-  const target = rateFraction(rates.rates[to])
+  return convertRateMinor(amount, rates.rates[from], rates.rates[to])
+}
+
+export function convertRateMinor(amount: bigint, sourceRate: string, targetRate: string): bigint {
+  const source = rateFraction(sourceRate)
+  const target = rateFraction(targetRate)
   const numerator = (amount < 0 ? -amount : amount) * target.numerator * source.denominator
   const denominator = target.denominator * source.numerator
   const rounded = (numerator + denominator / 2n) / denominator

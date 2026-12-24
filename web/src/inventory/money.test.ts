@@ -1,8 +1,19 @@
 import { describe, expect, it } from 'vitest'
-import { convertInventoryMinor, formatInventoryMoney, formatInventoryOverview, inventoryMinorUnits, normalizeInventoryMoney } from './money'
+import { convertInventoryMinor, formatInventoryMoney, formatInventoryOverview, inventoryBalanceMinor, inventoryMinorUnits, normalizeInventoryMoney, signedInventoryMinorUnits } from './money'
 import { rates } from './fixtures.test-support'
 
 describe('inventory decimal money', () => {
+  it('assigns the lending sign without changing input magnitudes or losing negative FX cents', () => {
+    expect(inventoryBalanceMinor('123.45', 'BORROWED')).toBe(-12345n)
+    expect(inventoryBalanceMinor('123.45', 'LENT')).toBe(12345n)
+    expect(inventoryBalanceMinor('123.45', null)).toBe(12345n)
+    expect(inventoryBalanceMinor('0.00', 'BORROWED')).toBe(0n)
+    expect(signedInventoryMinorUnits('-99999999999999.99')).toBe(-9999999999999999n)
+    expect(convertInventoryMinor(-1n, 'CNY', 'USD', rates)).toBe(-1n)
+    expect(() => inventoryBalanceMinor('-1.00', 'BORROWED')).toThrow()
+    expect(() => signedInventoryMinorUnits('--1.00')).toThrow()
+  })
+
   it('normalizes entered decimal text without floating point addition', () => {
     expect(normalizeInventoryMoney(' 00012.3 ')).toBe('12.30')
     expect(normalizeInventoryMoney('0.')).toBe('0.00')

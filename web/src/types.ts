@@ -25,7 +25,9 @@ export interface CategoryDraft {
 export interface Transaction {
   syncId: string
   serverVersion: number
+  /** Bookkeeping amount in CNY; foreignAmount preserves the original currency. */
   amount: number
+  foreignAmount?: TransactionForeignAmount | null
   type: TransactionType
   categoryId: number | null
   categoryName: string | null
@@ -51,6 +53,7 @@ export interface TransactionDraft {
   syncId?: string
   serverVersion?: number
   amount: number
+  foreignAmount?: TransactionForeignAmount | null
   type: TransactionType
   categoryName: string
   merchantName: string
@@ -83,3 +86,4 @@ export interface FamilyMember {
   displayName?: string
   role: LedgerRole
 }
+import type { TransactionForeignAmount } from './transactionCurrency'

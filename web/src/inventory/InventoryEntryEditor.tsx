@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { DialogBackdrop } from '../DialogBackdrop'
-import { assetClassLabels, channelLabels, channelSuggestions, currencyLabels } from './calculations'
+import { assetClassLabels, channelLabels, channelSuggestions, currencyLabels, lendingDirectionLabels } from './calculations'
 import { inventoryErrorMessage, isAbortError } from './errors'
 import { formatInventoryMoney, inventoryMinorUnits, normalizeInventoryMoney } from './money'
 import { parseInsurancePlan } from './validation'
+import { INVENTORY_NOTE_MAX_LENGTH, normalizeInventoryNote } from './notes'
 import { normalizeStockShares, normalizeStockSymbol, stockMarketInfo, stockPositionValue } from './stocks'
 import { StockQuoteDetails } from './StockQuoteDetails'
-import { INVENTORY_ASSET_CLASSES, INVENTORY_CHANNELS, INVENTORY_CURRENCIES, STOCK_MARKETS } from './types'
+import { INVENTORY_ASSET_CLASSES, INVENTORY_CHANNELS, INVENTORY_CURRENCIES, INVENTORY_LENDING_DIRECTIONS, STOCK_MARKETS } from './types'
 import type { InsurancePlan, InventoryEntry, InventoryEntryDraft, InventoryPerson, StockMarket, StockQuote } from './types'
 
 type PlanInputs = Record<keyof InsurancePlan, string>
@@ -27,27 +28,35 @@ function planInputs(plan: InsurancePlan | null | undefined, month: string): Plan
 export function InventoryEntryEditor({
   entry,
   people,
+  bankNames = [],
   defaultPersonId,
   month,
   onClose,
   onSave,
   onQuote,
+  onRemove,
+  removeDisabled = false,
+  suspended = false,
 }: {
   entry?: InventoryEntry
   people: InventoryPerson[]
+  bankNames?: readonly string[]
   defaultPersonId: string
   month: string
   onClose: () => void
   onSave: (draft: InventoryEntryDraft) => Promise<void>
   onQuote: (market: StockMarket, symbol: string, signal: AbortSignal) => Promise<StockQuote>
+  onRemove?: () => void
+  removeDisabled?: boolean
+  suspended?: boolean
 }) {
   const [draft, setDraft] = useState<InventoryEntryDraft>(() => entry ? {
-    personId: entry.personId, name: entry.name, channelType: entry.channelType,
-    channelName: entry.channelName, assetClass: entry.assetClass,
+    personId: entry.personId, name: entry.name, note: entry.note, channelType: entry.channelType,
+    channelName: entry.channelName, assetClass: entry.assetClass, lendingDirection: entry.lendingDirection,
     currency: entry.currency, balance: entry.balance, insurance: entry.insurance, position: entry.position,
   } : {
-    personId: defaultPersonId, name: '', channelType: 'WECHAT', channelName: '微信钱包',
-    assetClass: 'DEPOSIT', currency: 'CNY', balance: null, insurance: null, position: null,
+    personId: defaultPersonId, name: '', note: null, channelType: 'WECHAT', channelName: '微信钱包',
+    assetClass: 'DEPOSIT', lendingDirection: null, currency: 'CNY', balance: null, insurance: null, position: null,
   })
   const [balance, setBalance] = useState(entry?.balance ?? '')
   const [hasPlan, setHasPlan] = useState(Boolean(entry?.insurance))
@@ -152,6 +161,7 @@ export function InventoryEntryEditor({
       await onSave({
         ...draft,
         name,
+        note: normalizeInventoryNote(draft.note),
         channelName: draft.channelName.trim().replace(/\s+/g, ' '),
         balance: usingShares ? null : balance.trim() ? normalizeInventoryMoney(balance) : null,
         insurance,
@@ -164,8 +174,9 @@ export function InventoryEntryEditor({
     }
   }
 
-  return <DialogBackdrop className="modal-backdrop transaction-modal-backdrop" onMouseDown={saving ? undefined : onClose}>
-    <section className="modal transaction-modal inventory-editor" role="dialog" aria-modal="true" aria-labelledby="inventory-entry-title" onMouseDown={(event) => event.stopPropagation()}>
+  return <DialogBackdrop className="modal-backdrop transaction-modal-backdrop" onMouseDown={saving || suspended ? undefined : onClose}>
+    <section className="modal transaction-modal inventory-editor" role="dialog" aria-modal="true" aria-labelledby="inventory-entry-title"
+      inert={suspended} aria-hidden={suspended || undefined} onMouseDown={(event) => event.stopPropagation()}>
       <header className="modal-header">
         <div><p className="eyebrow">{month} · 月度盘点</p><h2 id="inventory-entry-title">{entry ? '编辑盘点条目' : '新增资产'}</h2></div>
         <button className="icon-button" aria-label="关闭" disabled={saving} onClick={onClose}>×</button>
@@ -180,33 +191,44 @@ export function InventoryEntryEditor({
           </select></label>
           <label>资产类别<select className="inventory-asset-select" data-asset-class={draft.assetClass} value={draft.assetClass} disabled={saving || draft.channelType === 'INSURANCE' || usingShares} onChange={(event) => {
             const next = INVENTORY_ASSET_CLASSES.find((value) => value === event.target.value)
-            if (next) update('assetClass', next)
+            if (next) setDraft((current) => ({
+              ...current, assetClass: next, lendingDirection: next === 'LENDING' ? current.lendingDirection ?? 'LENT' : null,
+            }))
           }}>{INVENTORY_ASSET_CLASSES.map((value) => <option key={value} value={value}>{assetClassLabels[value]}</option>)}</select></label>
+          {draft.assetClass === 'LENDING' && <label>拆借类型<select value={draft.lendingDirection ?? 'LENT'} disabled={saving} onChange={(event) => {
+            const next = INVENTORY_LENDING_DIRECTIONS.find((value) => value === event.target.value)
+            if (next) update('lendingDirection', next)
+          }}>{INVENTORY_LENDING_DIRECTIONS.map((value) => <option key={value} value={value}>
+            {lendingDirectionLabels[value]}{value === 'BORROWED' ? '（计为负数）' : '（计为正数）'}
+          </option>)}</select></label>}
           <label>渠道类型<select value={draft.channelType} disabled={saving} onChange={(event) => {
             const next = INVENTORY_CHANNELS.find((value) => value === event.target.value)
             if (!next) return
             setDraft((current) => ({
-              ...current, channelType: next, channelName: channelSuggestions[next][0] || channelLabels[next],
-              ...(next === 'INSURANCE' || next === 'BROKER' ? { assetClass: 'INVESTMENT' } : {}),
+              ...current, channelType: next, channelName: next === 'BANK' ? '' : channelSuggestions[next][0] || channelLabels[next],
+              ...(next === 'INSURANCE' || next === 'BROKER' ? { assetClass: 'INVESTMENT', lendingDirection: null } : {}),
               ...(next === 'BROKER' ? { currency: stockMarketInfo[stockMarket].currency } : {}),
             }))
             setStockMode(next === 'BROKER')
             if (next !== 'INSURANCE') setHasPlan(false)
           }}>{INVENTORY_CHANNELS.map((value) => <option key={value} value={value}>{channelLabels[value]}</option>)}</select></label>
-          <label>渠道／机构名称<input list="inventory-channel-options" maxLength={100} value={draft.channelName} disabled={saving} onChange={(event) => update('channelName', event.target.value)} />
-            <datalist id="inventory-channel-options">{channelSuggestions[draft.channelType].map((name) => <option key={name} value={name} />)}</datalist>
+          <label>渠道／机构名称<input list="inventory-channel-options" maxLength={100} value={draft.channelName} disabled={saving}
+            placeholder={draft.channelType === 'BANK' ? '选择已有银行或输入银行名称' : undefined} onChange={(event) => update('channelName', event.target.value)} />
+            <datalist id="inventory-channel-options">{(draft.channelType === 'BANK' ? bankNames : channelSuggestions[draft.channelType]).map((name) => <option key={name} value={name} />)}</datalist>
           </label>
           <label>账户／产品名称{usingShares ? '（可留空使用证券名称）' : ''}<input autoFocus maxLength={100} placeholder="例如：工资卡、余额宝、ESPP、分红险保单" value={draft.name} disabled={saving} onChange={(event) => update('name', event.target.value)} /></label>
           <label>记账币种<select value={draft.currency} disabled={saving || usingShares} onChange={(event) => {
             const next = INVENTORY_CURRENCIES.find((value) => value === event.target.value)
             if (next) update('currency', next)
           }}>{INVENTORY_CURRENCIES.map((value) => <option key={value} value={value}>{currencyLabels[value]} · {value}</option>)}</select></label>
-          {!usingShares && <label className="inventory-wide-field">{draft.channelType === 'INSURANCE' ? '本月现金价值／估值' : '本月余额／估值'}（可暂不填）<input inputMode="decimal" maxLength={18} value={balance} disabled={saving} placeholder="留空表示尚未估值，不计为零" onChange={(event) => setBalance(event.target.value)} /></label>}
+          {!usingShares && <label className="inventory-wide-field">{draft.assetClass === 'LENDING' ? '本月拆借金额' : draft.channelType === 'INSURANCE' ? '本月现金价值／估值' : '本月余额／估值'}（可暂不填）<input inputMode="decimal" maxLength={18} value={balance} disabled={saving} placeholder="留空表示尚未估值，不计为零" onChange={(event) => setBalance(event.target.value)} />
+            {draft.assetClass === 'LENDING' && <small>金额填写正数；收储作为负数扣除，出借作为正数计入资产。留空仍表示未估值。</small>}
+          </label>}
         </div>
         {draft.channelType === 'BROKER' && <section className="inventory-stock-editor">
           <label className="privacy-toggle"><input type="checkbox" checked={stockMode} disabled={saving} onChange={(event) => {
             setStockMode(event.target.checked)
-            if (event.target.checked) setDraft((current) => ({ ...current, assetClass: 'INVESTMENT', currency: stockMarketInfo[stockMarket].currency }))
+            if (event.target.checked) setDraft((current) => ({ ...current, assetClass: 'INVESTMENT', lendingDirection: null, currency: stockMarketInfo[stockMarket].currency }))
           }} /><span><strong>优先按股票数量盘点</strong><small>填写市场、代码和股数，自动计算估值；券商现金或其他产品可取消此项，按金额记录。</small></span></label>
           {usingShares && <>
             <div className="form-grid">
@@ -252,9 +274,19 @@ export function InventoryEntryEditor({
             <p className="inventory-note">计划保费与收益单独展示，绝不以“保费减收益”代替保单资产价值；合计只使用填写的现金价值／估值。</p>
           </fieldset>}
         </>}
+        <div className="form-grid inventory-note-field">
+          <label className="inventory-wide-field">备注（选填）
+            <textarea rows={3} maxLength={INVENTORY_NOTE_MAX_LENGTH} value={draft.note ?? ''} disabled={saving}
+              placeholder="例如：资金用途、到期安排或本月说明" onChange={(event) => update('note', event.target.value)}
+              aria-describedby="inventory-note-length" />
+            <small id="inventory-note-length">{draft.note?.length ?? 0}/{INVENTORY_NOTE_MAX_LENGTH}</small>
+          </label>
+        </div>
         {error && <p className="field-error" role="alert">{error}</p>}
       </div>
       <footer className="modal-actions transaction-modal-actions">
+        {entry && onRemove && <button type="button" className="danger-button inventory-remove-action"
+          disabled={saving || removeDisabled} onClick={onRemove}>从本月移除</button>}
         <button className="secondary" disabled={saving} onClick={onClose}>取消</button>
         <button className="primary" disabled={saving || !draft.channelName.trim() || (usingShares ? !quote || valuation.amount === null : !draft.name.trim())} onClick={() => void save()}>{saving ? '保存中…' : '保存本月盘点'}</button>
       </footer>

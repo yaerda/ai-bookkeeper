@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { people } from './fixtures.test-support'
-import { InventoryAssetTag, InventoryGroupAmounts, InventoryMemberBadge } from './InventoryLabels'
+import { InventoryAssetTag, InventoryEntryNote, InventoryGroupAmounts, InventoryMemberBadge } from './InventoryLabels'
+import { PresentationContext } from '../presentationMode'
 
 describe('inventory identification labels', () => {
   it('keeps the three category names and distinct theme selectors visible', () => {
@@ -35,5 +36,27 @@ describe('inventory identification labels', () => {
     expect(original).toContain('1.00')
     expect(original).toContain('2.00')
     expect(original).not.toContain('3.00')
+  })
+
+  it('shows only the nickname on asset cards without repeating its leading emoji in an avatar', () => {
+    const html = renderToStaticMarkup(<InventoryMemberBadge person={{ ...people[0], name: '🍊橙子' }} current tone={0} nameOnly />)
+    expect(html).toContain('inventory-member-badge name-only')
+    expect(html).toContain('<strong>🍊橙子</strong>')
+    expect(html.match(/🍊/gu)).toHaveLength(1)
+    expect(html).not.toContain('inventory-member-avatar')
+    expect(html).not.toContain('<small>')
+    expect(html).toContain('title="本人"')
+    expect(html).toContain(`data-person-id="${people[0].id}"`)
+  })
+
+  it('shows note text without treating it as markup and hides it completely during presentation', () => {
+    const note = '资金用途 12345\n<备注> 🍊'
+    const html = renderToStaticMarkup(<InventoryEntryNote note={note} />)
+    expect(html).toContain('class="inventory-note inventory-entry-note"')
+    expect(html).toContain('资金用途 12345\n&lt;备注&gt; 🍊')
+    expect(renderToStaticMarkup(<InventoryEntryNote note={null} />)).toBe('')
+    expect(renderToStaticMarkup(<PresentationContext.Provider value={{ enabled: true, warning: '', cycle: 1, toggle: () => {} }}>
+      <InventoryEntryNote note={note} />
+    </PresentationContext.Provider>)).toBe('')
   })
 })

@@ -22,6 +22,10 @@ export const inventoryMoneySchema = z.string()
     const [whole, fraction = ""] = value.split(".");
     return `${whole}.${fraction.padEnd(2, "0")}`;
   });
+export const inventoryNoteSchema = z.string().max(300)
+  .regex(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]*$/u)
+  .transform((value) => value.trim() || null)
+  .nullable();
 const year = z.number().int().min(1900).max(2200);
 const years = z.number().int().min(1).max(200).nullable();
 const paymentMonth = z.number().int().min(1).max(12);
@@ -50,34 +54,38 @@ const draftFields = {
   name: normalizedName(100),
   channelType: z.enum(["WECHAT", "ALIPAY", "BANK", "BROKER", "INSURANCE", "OTHER"]),
   channelName: normalizedName(100),
-  assetClass: z.enum(["DEPOSIT", "WEALTH", "INVESTMENT"]),
+  assetClass: z.enum(["DEPOSIT", "WEALTH", "INVESTMENT", "LENDING"]),
+  lendingDirection: z.enum(["BORROWED", "LENT"]).nullable().optional(),
   currency: z.enum(["CNY", "HKD", "USD"]).default("CNY"),
   balance: inventoryMoneySchema.nullable(),
   insurance: inventoryInsuranceSchema.nullable(),
-  position: stockPositionDraftSchema.nullable().optional()
+  position: stockPositionDraftSchema.nullable().optional(),
+  note: inventoryNoteSchema.optional()
 };
 
-function validInsuranceEntry(input: {
+function validAssetEntry(input: {
   insurance: unknown;
   channelType: string;
   assetClass: string;
   currency: string;
   position?: StockPositionDraft | null;
+  lendingDirection?: "BORROWED" | "LENT" | null;
 }) {
-  return (input.channelType !== "INSURANCE" || input.assetClass === "INVESTMENT") &&
+  return (input.assetClass === "LENDING" ? input.lendingDirection != null : input.lendingDirection == null) &&
+    (input.channelType !== "INSURANCE" || input.assetClass === "INVESTMENT") &&
     (input.insurance === null || input.channelType === "INSURANCE") &&
     (!input.position || (input.channelType === "BROKER" && input.assetClass === "INVESTMENT" &&
       input.currency === stockMarketInfo[input.position.market].currency));
 }
 
 export const inventoryDraftSchema = z.object(draftFields).strict()
-  .refine(validInsuranceEntry, { message: "Insurance belongs to the investment asset class." });
+  .refine(validAssetEntry, { message: "Choose a valid lending direction, insurance class or stock position." });
 export const inventoryPutSchema = z.object({
   ...draftFields,
   month: inventoryMonthSchema,
   expectedRevision: inventoryRevisionSchema
-}).strict().refine(validInsuranceEntry, {
-  message: "Insurance belongs to the investment asset class."
+}).strict().refine(validAssetEntry, {
+  message: "Choose a valid lending direction, insurance class or stock position."
 });
 export const inventoryDeleteSchema = z.object({
   month: inventoryMonthSchema,
@@ -106,6 +114,9 @@ export const inventoryLedgerQuerySchema = z.object({
 export const inventoryMonthQuerySchema = inventoryLedgerQuerySchema.extend({
   month: inventoryMonthSchema
 });
+export const inventoryHistoryQuerySchema = inventoryMonthQuerySchema.extend({
+  groupBy: z.literal("CHANNEL").optional()
+});
 
 export type InsurancePlan = z.infer<typeof inventoryInsuranceSchema>;
 export type InventoryEntryDraft = z.infer<typeof inventoryDraftSchema>;
@@ -122,8 +133,10 @@ export interface InventoryPerson {
   version: number | null;
 }
 
-export interface InventoryEntry extends Omit<InventoryEntryDraft, "position"> {
+export interface InventoryEntry extends Omit<InventoryEntryDraft, "position" | "note" | "lendingDirection"> {
   position: StockPosition | null;
+  note: string | null;
+  lendingDirection: "BORROWED" | "LENT" | null;
   id: string;
   month: string;
   sourceMonth: string;
@@ -136,6 +149,7 @@ export interface InventoryHistoryGroup {
   personId: string;
   assetClass: InventoryEntryDraft["assetClass"];
   currency: InventoryEntryDraft["currency"];
+  channelType?: InventoryEntryDraft["channelType"];
   total: string | null;
   values: string[];
   count: number;
@@ -146,6 +160,7 @@ export interface InventoryHistoryGroup {
 export interface InventoryHistory {
   ledgerId: string;
   month: string;
+  groupBy?: "CHANNEL";
   points: Array<{ month: string; participants: string[]; groups: InventoryHistoryGroup[] }>;
 }
 

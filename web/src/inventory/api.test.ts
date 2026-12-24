@@ -1,10 +1,46 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, BookkeeperApi } from '../api'
 import { entry, entryId, grantToken, ledgerId, people, rates, snapshot, stockQuote } from './fixtures.test-support'
+import { inventoryHistoryMonths } from './validation'
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('private inventory API', () => {
+  it('opts into channel history using the same protected, uncached and abortable request', async () => {
+    const history = {
+      ledgerId, month: '2026-09', groupBy: 'CHANNEL',
+      points: inventoryHistoryMonths('2026-09').map((month) => ({ month, participants: [], groups: [] })),
+    }
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify(history)))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', async () => 'bearer')
+    const controller = new AbortController()
+    await expect(api.getInventoryHistory(ledgerId, '2026-09', grantToken, controller.signal)).resolves.toEqual(history)
+    const [url, init] = fetchMock.mock.calls[0]
+    expect(String(url)).toBe(`https://api.example/api/inventory/history?month=2026-09&groupBy=CHANNEL&ledgerId=${ledgerId}`)
+    expect(String(url)).not.toContain(grantToken)
+    expect(new Headers(init?.headers).get('X-Inventory-Grant')).toBe(grantToken)
+    expect(init?.cache).toBe('no-store')
+    expect(init?.signal).toBe(controller.signal)
+    const legacy = { ...history }
+    Reflect.deleteProperty(legacy, 'groupBy')
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify(legacy)))
+    await expect(api.getInventoryHistory(ledgerId, '2026-09', grantToken)).rejects.toThrow('盘点数据响应无效')
+  })
+
+  it('sends the lending direction with an unsigned magnitude and verifies the returned direction', async () => {
+    const saved = entry({ assetClass: 'LENDING', lendingDirection: 'BORROWED', balance: '123.45' })
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ entry: saved })))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', async () => 'bearer', () => 'OWNER')
+    await expect(api.saveInventoryEntry(ledgerId, '2026-09', entryId, 0, saved, grantToken)).resolves.toEqual(saved)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      assetClass: 'LENDING', lendingDirection: 'BORROWED', balance: '123.45',
+    })
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ entry: { ...saved, lendingDirection: 'LENT' } })))
+    await expect(api.saveInventoryEntry(ledgerId, '2026-09', entryId, 0, saved, grantToken)).rejects.toThrow('拆借类型未得到服务端确认')
+  })
+
   it('reuses account passcode verification and accepts only a scoped unlock result', async () => {
     const result = { verified: true, version: 3, grant: { token: grantToken, expiresAt: new Date(Date.now() + 60000).toISOString() } }
     const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify(result)))
@@ -58,6 +94,44 @@ describe('private inventory API', () => {
     expect(JSON.parse(String(init?.body))).not.toHaveProperty('sourceMonth')
     expect(JSON.parse(String(init?.body))).not.toHaveProperty('revision')
     expect(JSON.parse(String(init?.body))).not.toHaveProperty('updatedAt')
+  })
+
+  it('sends normalized notes with the monthly write and verifies the saved value', async () => {
+    const note = '本月说明 🍊\n保留多行'
+    const saved = entry({ note, revision: 2 })
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ entry: saved })))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', async () => 'bearer', () => 'EDITOR')
+    await expect(api.saveInventoryEntry(ledgerId, '2026-09', entryId, 1, entry({ note: `  ${note}  ` }), grantToken)).resolves.toEqual(saved)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ note, month: '2026-09', expectedRevision: 1 })
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain('本月说明')
+  })
+
+  it('sends an explicit null to clear a note and does not silently accept a missing or ignored note', async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ entry: entry({ revision: 2 }) })))
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', async () => 'bearer', () => 'OWNER')
+    await api.saveInventoryEntry(ledgerId, '2026-09', entryId, 1, entry({ note: ' \n ' }), grantToken)
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toHaveProperty('note', null)
+    await expect(api.saveInventoryEntry(ledgerId, '2026-09', entryId, 1, entry({ note: '必须保存的备注' }), grantToken))
+      .rejects.toThrow('备注未得到服务端确认')
+    const legacy = { ...entry({ revision: 2 }) }
+    Reflect.deleteProperty(legacy, 'note')
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ entry: legacy })))
+    await expect(api.saveInventoryEntry(ledgerId, '2026-09', entryId, 1, entry({ note: '必须保存的备注' }), grantToken))
+      .rejects.toThrow('备注未得到服务端确认')
+  })
+
+  it('rejects invalid note data before token acquisition or any write', async () => {
+    const token = vi.fn(async () => 'bearer')
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const api = new BookkeeperApi('https://api.example/api', token, () => 'OWNER')
+    for (const note of ['a'.repeat(301), 'invalid\u0000note']) {
+      await expect(api.saveInventoryEntry(ledgerId, '2026-09', entryId, 1, entry({ note }), grantToken)).rejects.toThrow('备注')
+    }
+    expect(token).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('adds a name-only profile without an email, user identity or invitation request', async () => {
@@ -115,7 +189,7 @@ describe('private inventory API', () => {
 
   it('sends stock intent but never trusts a caller-supplied quote, and confirms unchanged without repricing', async () => {
     const saved = entry({
-      channelType: 'BROKER', assetClass: 'INVESTMENT', currency: 'USD', balance: '5.01',
+      channelType: 'BROKER', assetClass: 'INVESTMENT', currency: 'USD', balance: '5.01', note: '股票长期持有计划',
       position: { market: 'US', symbol: 'MSFT', shares: '1', quote: stockQuote },
     })
     const fetchMock = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({ entry: saved })))
@@ -124,6 +198,7 @@ describe('private inventory API', () => {
     await api.saveInventoryEntry(ledgerId, '2026-09', entryId, 1, saved, grantToken)
     const sent = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
     expect(sent.position).toEqual({ market: 'US', symbol: 'MSFT', shares: '1' })
+    expect(sent.note).toBe('股票长期持有计划')
     expect(JSON.stringify(sent)).not.toContain('unitPrice')
     await api.confirmInventoryEntry(ledgerId, '2026-09', entryId, 1, grantToken)
     expect(String(fetchMock.mock.calls[1][0])).toContain(`/entries/${entryId}/confirm`)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { transactionRecordedByLabel, transactionRecordedBySummary } from './transactionRecordedBy'
+import { transactionRecordedByLabel } from './transactionRecordedBy'
 
 describe('transaction recorded-by labels', () => {
   it('prefers cloud nickname, then email, then neutral missing-member fallback', () => {
@@ -20,14 +20,13 @@ describe('transaction recorded-by labels', () => {
     })).toBe('成员信息未提供')
   })
 
-  it('keeps legacy unknown rows explicitly unknown only when requested', () => {
+  it('returns no label for legacy rows without reliable recorder information', () => {
     const legacy = {
       recordedByDisplayName: null,
       recordedByEmail: null,
       recordedByUserId: null,
     }
     expect(transactionRecordedByLabel(legacy)).toBeNull()
-    expect(transactionRecordedBySummary(legacy, false)).toBeNull()
-    expect(transactionRecordedBySummary(legacy, true)).toBe('未记录')
+    expect(transactionRecordedByLabel({})).toBeNull()
   })
 })

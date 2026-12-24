@@ -38,10 +38,13 @@ describe('presentation-only privacy', () => {
 
   it('masks amounts, prices and shares in text and accessible chart labels while retaining dimensions', () => {
     const html = renderToStaticMarkup(<PresentationProvider initialMode>
-      <ExpenseCategoryChart categories={[{ name: '餐饮', amount: 1691.73, percentage: 100 }]} catalog={[]} transactions={[]} total={1691.73} onSelect={() => undefined} />
+      <ExpenseCategoryChart categories={[{ name: '餐饮', amount: 1691.73, percentage: 100 }]} catalog={[]} transactions={[]} total={1691.73} onSelect={() => undefined} onSelectTotal={() => undefined} />
       <StockQuoteDetails quote={stockQuote} shares="123.4567" />
       <InventoryGroupAmounts group={{ key: 'x', label: 'Group', count: 1, unvalued: 0, totals: { CNY: 987654321n } }} display="CNY" />
-      <InventoryTrendPlot points={[{ month: '2026-09', value: 987654321n, hasData: true, count: 1, confirmed: 0, carried: 1, unvalued: 0, needsRate: false }]}
+      <InventoryTrendPlot points={[{
+        month: '2026-09', value: 987654321n, hasData: true, count: 1, confirmed: 0, carried: 1, unvalued: 0, needsRate: false,
+        channels: [{ channelType: 'BANK', value: 987654321n, count: 1, confirmed: 0, carried: 1, unvalued: 0, needsRate: false }],
+      }]}
         currency="CNY" selectedMonth="2026-09" disabled={false} onMonth={() => undefined} />
     </PresentationProvider>)
     for (const amount of ['1,691.73', '1691.73', '9,876,543.21', '123.4567', '5.005']) expect(html).not.toContain(amount)
@@ -50,5 +53,6 @@ describe('presentation-only privacy', () => {
     expect(html).toContain('MSFT')
     expect(html).toContain('2026-09')
     expect(html).toContain('待确认')
+    expect(html).toContain('aria-label="查看本月支出全部明细"')
   })
 })

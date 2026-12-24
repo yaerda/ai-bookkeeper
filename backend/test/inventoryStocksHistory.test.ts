@@ -32,7 +32,7 @@ function read(f: Fixture, token: string, month: string) {
   return f.handlers.inventoryGet(inventoryRequest("GET", `inventory?ledgerId=${ledgerId}&month=${month}`, { token }), f.context);
 }
 function history(f: Fixture, token: string, month: string, account: Account = "alice", ledger = ledgerId) {
-  return f.handlers.inventoryHistory(inventoryRequest("GET", `inventory/history?ledgerId=${ledger}&month=${month}`, { token, account }), f.context);
+  return f.handlers.inventoryHistory(inventoryRequest("GET", `inventory/history?ledgerId=${ledger}&month=${month}&groupBy=CHANNEL`, { token, account }), f.context);
 }
 function remove(f: Fixture, token: string, id: string, month: string, expectedRevision: number) {
   return f.handlers.inventoryEntryWrite(inventoryRequest("DELETE", `inventory/entries/${id}?ledgerId=${ledgerId}`, {
@@ -271,7 +271,7 @@ describe("read-only chronological monthly history", () => {
       assert.equal(group.total === null ? null : inventoryMinorUnits(group.total),
         group.values.length === 0 ? null : nativeSum);
       assert.deepEqual(Object.keys(group).sort(), [
-        "assetClass", "carried", "confirmed", "count", "currency", "personId", "total", "unvalued", "values"
+        "assetClass", "carried", "channelType", "confirmed", "count", "currency", "personId", "total", "unvalued", "values"
       ]);
     }
     assert.deepEqual((await db.database.query("select to_jsonb(e)::text as value from inventory_entry e order by month, entry_id")).rows, before);
@@ -348,7 +348,7 @@ describe("read-only chronological monthly history", () => {
     const points = response.jsonBody.points;
     const february = points.find((point: { month: string }) => point.month === "2026-02");
     assert.deepEqual(february.groups[0], {
-      personId: `user:${aliceId}`, assetClass: "DEPOSIT", currency: "CNY",
+      personId: `user:${aliceId}`, assetClass: "DEPOSIT", currency: "CNY", channelType: "BANK",
       total: null, values: [], count: 1, confirmed: 0, carried: 1, unvalued: 1
     });
     const march = points.at(-1);
@@ -358,5 +358,48 @@ describe("read-only chronological monthly history", () => {
     assertStatus(await history(f, "z".repeat(43), "2026-03"), 423);
     f.clock.now += inventoryGrantDurationMs;
     assertStatus(await history(f, token, "2026-03"), 423);
+  });
+
+  it("opts into channel-type history without changing the legacy aggregate contract", async () => {
+    const f = await inventoryFixture(db);
+    const token = await f.unlock();
+    const draft = { ...basicDraft, month: "2026-01", expectedRevision: 0 };
+    const bank = await write(f, token, { ...draft, balance: "0.01" });
+    assertStatus(bank, 200);
+    assertStatus(await write(f, token, { ...draft, balance: "0.02", channelName: "Second bank" }, secondEntryId), 200);
+    assertStatus(await write(f, token, { ...draft, channelType: "WECHAT", channelName: "Wallet", balance: "0.03" }, thirdId), 200);
+    assertStatus(await write(f, token, {
+      ...draft, month: "2026-02", expectedRevision: bank.jsonBody.entry.revision,
+      channelType: "ALIPAY", channelName: "Moved account", balance: "0.04"
+    }), 200);
+    const before = (await db.database.query("select to_jsonb(e)::text as value from inventory_entry e order by month, entry_id")).rows;
+    const response = await history(f, token, "2026-02");
+    assertStatus(response, 200);
+    const result = parseInventoryHistory(response.jsonBody, ledgerId, "2026-02");
+    const january = result.points.at(-2)!.groups;
+    assert.deepEqual(january.map((group) => [group.channelType, group.total, group.count]), [
+      ["BANK", "0.03", 2], ["WECHAT", "0.03", 1]
+    ]);
+    assert.deepEqual(result.points.at(-1)!.groups.map((group) =>
+      [group.channelType, group.total, group.confirmed, group.carried]), [
+      ["ALIPAY", "0.04", 1, 0], ["BANK", "0.02", 0, 1], ["WECHAT", "0.03", 0, 1]
+    ]);
+    const legacy = await f.handlers.inventoryHistory(inventoryRequest(
+      "GET", `inventory/history?ledgerId=${ledgerId}&month=2026-02`, { token }
+    ), f.context);
+    assertStatus(legacy, 200);
+    assert.equal(Object.hasOwn(legacy.jsonBody, "groupBy"), false);
+    assert.deepEqual(legacy.jsonBody.points.at(-1).groups, [{
+      personId: `user:${aliceId}`, assetClass: "DEPOSIT", currency: "CNY",
+      total: "0.09", values: ["0.04", "0.02", "0.03"], count: 3, confirmed: 1, carried: 2, unvalued: 0
+    }]);
+    for (const query of ["groupBy=PERSON", "groupBy=CHANNEL&groupBy=CHANNEL", "groupBy=CHANNEL&extra=true"]) {
+      assertStatus(await f.handlers.inventoryHistory(inventoryRequest(
+        "GET", `inventory/history?ledgerId=${ledgerId}&month=2026-02&${query}`, { token }
+      ), f.context), 400);
+    }
+    assert.deepEqual((await db.database.query("select to_jsonb(e)::text as value from inventory_entry e order by month, entry_id")).rows, before);
+    assert.equal(f.stockCalls.length, 0);
+    assert.equal(f.fxCalls.length, 0);
   });
 });

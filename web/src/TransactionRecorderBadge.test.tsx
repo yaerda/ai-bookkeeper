@@ -10,10 +10,12 @@ describe('family transaction recorder badge', () => {
     expect(html).toContain('录入人：家庭成员甲')
     expect(html).not.toContain('fixture@example.invalid')
   })
-  it('distinguishes unknown history from known identity with unavailable name', () => {
+  it('omits unknown history while keeping a known identity with unavailable name', () => {
     const unknown = renderToStaticMarkup(<TransactionRecorderBadge transaction={{}} />)
-    expect(unknown).toContain('录入人：未记录')
-    expect(unknown).toContain('不推测为账本所有者')
+    expect(unknown).toBe('')
+    expect(renderToStaticMarkup(<TransactionRecorderBadge transaction={{
+      recordedByDisplayName: ' ', recordedByEmail: '\t', recordedByUserId: ' ',
+    }} />)).toBe('')
     const known = renderToStaticMarkup(<TransactionRecorderBadge transaction={{ recordedByUserId: 'fixture-user' }} />)
     expect(known).toContain('成员信息未提供')
     expect(known).not.toContain('已退出成员')

@@ -29,6 +29,8 @@ describe('application authentication boundary', () => {
   it('shows safe bootstrap loading instead of flashing login or financial data', () => {
     const html = renderToString(<App />)
     expect(html).toContain('正在恢复登录')
+    expect(html).toContain('聪明记账，清晰生活')
+    expect(html).not.toContain('安全恢复登录')
     expect(html).not.toContain('使用邮箱验证码登录')
     expect(html).not.toContain('月度盘点')
     expect(auth.getAccessToken).not.toHaveBeenCalled()
@@ -36,13 +38,16 @@ describe('application authentication boundary', () => {
 
   it('hides the cached-account workspace until authentication is ready', () => {
     for (const phase of ['loading', 'needs-interaction', 'error'] as const) {
-      auth.snapshot = { ...auth.snapshot, account, phase }
+      auth.snapshot = { ...auth.snapshot, account, phase, message: phase === 'loading' ? null : '登录状态需要恢复' }
       const html = renderToString(<App />)
       expect(html).not.toContain('财务概览')
       expect(html).not.toContain('月度盘点')
       if (phase !== 'loading') {
-        expect(html).toContain('继续登录')
+        expect(html).toContain('使用邮箱验证码登录')
         expect(html).toContain('重试连接')
+        expect(html).toContain('聪明记账，清晰生活')
+        expect(html).not.toContain('暂时无法恢复登录')
+        expect(html).not.toContain('安全恢复登录')
       }
     }
     expect(auth.getAccessToken).not.toHaveBeenCalled()
@@ -51,7 +56,7 @@ describe('application authentication boundary', () => {
   it('offers trusted-device persistence only as an explicit choice on sign-in', () => {
     auth.snapshot = { ...auth.snapshot, phase: 'ready' }
     const html = renderToString(<App />)
-    expect(html).toContain('在此个人设备保持登录')
+    expect(html).toContain('在此个人设备保持登录 30 天')
     expect(html).not.toContain('checked=""')
     expect(html).toContain('本页面不能直接代发或重发 Microsoft 验证码')
     auth.snapshot = { ...auth.snapshot, rememberDevice: true }

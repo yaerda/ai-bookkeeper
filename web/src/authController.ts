@@ -1,4 +1,5 @@
 import {
+  CacheLookupPolicy,
   EventType,
   InteractionRequiredAuthError,
   type AccountInfo,
@@ -18,7 +19,7 @@ const messages = {
   configuration: '登录配置不可用，请联系管理员。',
   initialization: '暂时无法初始化登录，请重试连接。',
   storage: '浏览器存储不可用，无法安全保存登录设置。请允许本站存储后重试。',
-  interaction: '登录需要更新，请选择“继续登录”完成身份验证。',
+  interaction: '登录需要更新，请重新登录完成身份验证。',
   connection: '暂时无法连接登录服务，请重试连接。',
   redirect: '无法打开登录页面，请重试。',
   logout: '退出未完成，本页已隐藏账号数据，请重试。',
@@ -54,6 +55,8 @@ interface AuthControllerOptions {
 function accountKey(account: AccountInfo) {
   return JSON.stringify([account.homeAccountId, account.localAccountId, account.tenantId, account.environment])
 }
+
+const rememberedRecoveryPrefix = 'aibookkeeper-remembered:'
 
 function sameAccount(left: AccountInfo | null, right: AccountInfo | null) {
   return left === right || Boolean(left && right && accountKey(left) === accountKey(right))
@@ -126,6 +129,29 @@ export function createAuthController(options: AuthControllerOptions) {
     finally { settingActiveAccount = false }
   }
 
+  const rememberVerifiedAccount = (account: AccountInfo) => {
+    if (!snapshot.rememberDevice) return
+    if (!options.storage.readRememberDevice()) throw new AuthServiceError('changed')
+    options.storage.saveRememberedSession(account)
+  }
+
+  const forgetRememberedSession = () => {
+    options.storage.clearRememberedSession()
+    options.storage.clearSilentRecovery()
+  }
+
+  const tryRememberedRecovery = async (instance: AuthClient, account: AccountInfo, cached: boolean) => {
+    if (!snapshot.rememberDevice || interaction || signingOut || tokenRefreshRequired) return false
+    const remembered = options.storage.readRememberedSession()
+    if (remembered.status !== 'active' || !sameAccount(remembered.account, account) || !options.storage.beginSilentRecovery()) return false
+    const state = rememberedRecoveryPrefix + encodeURIComponent(accountKey(account))
+    publish({ phase: 'loading', message: null })
+    await startInteraction('remembered-recovery', () => cached
+      ? instance.acquireTokenRedirect({ account, scopes: [options.apiScope], prompt: 'none', state })
+      : instance.loginRedirect({ loginHint: account.username || undefined, scopes: ['openid', 'profile', 'email', options.apiScope], prompt: 'none', state }))
+    return true
+  }
+
   const assertGeneration = (version: number, instance?: AuthClient) => {
     if (disposed || version !== generation || (instance && instance !== client)) throw new AuthServiceError('changed')
   }
@@ -148,6 +174,13 @@ export function createAuthController(options: AuthControllerOptions) {
   const reconcileAccount = () => {
     if (!initialized || !client || !snapshot.account || settingActiveAccount) return
     try {
+      if (snapshot.rememberDevice) {
+        const remembered = options.storage.readRememberedSession()
+        if (remembered.status !== 'active' || !sameAccount(remembered.account, snapshot.account)) {
+          clearAccount()
+          return
+        }
+      }
       const active = client.getActiveAccount()
       if (!sameAccount(active, snapshot.account) ||
         !client.getAllAccounts().some((account) => sameAccount(account, snapshot.account))) {
@@ -171,7 +204,10 @@ export function createAuthController(options: AuthControllerOptions) {
     if (disposed || instance !== client || version !== clientGeneration) return
     if (event.eventType === EventType.LOGOUT_START || event.eventType === EventType.LOGOUT_SUCCESS) {
       const removed = eventAccount(event.payload)
-      if (!removed || !snapshot.account || sameAccount(removed, snapshot.account)) clearAccount()
+      if (!removed || !snapshot.account || sameAccount(removed, snapshot.account)) {
+        clearAccount()
+        try { forgetRememberedSession() } catch { fail(new AuthServiceError('storage')) }
+      }
       else reconcileAccount()
       return
     }
@@ -196,6 +232,8 @@ export function createAuthController(options: AuthControllerOptions) {
     }
     try {
       setActiveAccount(instance, account)
+      rememberVerifiedAccount(account)
+      options.storage.clearSilentRecovery()
       tokenRefreshRequired = false
       failure = null
       publish({ account, phase: 'ready', message: null })
@@ -226,7 +264,10 @@ export function createAuthController(options: AuthControllerOptions) {
       options.storage.assertAvailable(rememberDevice)
       assertGeneration(version)
       publish({ rememberDevice })
-      if (!storageCleanup) storageCleanup = options.storage.subscribe(reconcileAccount, () => clearAccount())
+      if (!storageCleanup) storageCleanup = options.storage.subscribe(reconcileAccount, () => {
+        clearAccount()
+        try { forgetRememberedSession() } catch { fail(new AuthServiceError('storage')) }
+      })
       if (client && clientMode !== rememberDevice) detachClient()
       if (!client) {
         client = options.createClient(rememberDevice)
@@ -242,13 +283,61 @@ export function createAuthController(options: AuthControllerOptions) {
       assertGeneration(version, instance)
       const result = await instance.handleRedirectPromise()
       assertGeneration(version, instance)
+      if (result?.state?.startsWith(rememberedRecoveryPrefix)) {
+        let expected: string
+        try { expected = decodeURIComponent(result.state.slice(rememberedRecoveryPrefix.length)) }
+        catch { throw new AuthServiceError('changed') }
+        if (!result.account || expected !== accountKey(result.account)) throw new AuthServiceError('changed')
+        const remembered = options.storage.readRememberedSession()
+        if (!rememberDevice || remembered.status !== 'active' || !sameAccount(remembered.account, result.account)) {
+          setActiveAccount(instance, null)
+          throw new AuthServiceError('changed')
+        }
+      }
       const active = instance.getActiveAccount()
       const cachedActive = active && instance.getAllAccounts().find((account) => sameAccount(account, active))
-      const account = accountEventsBlocked ? null : result?.account ?? cachedActive ?? null
+      const remembered = rememberDevice ? options.storage.readRememberedSession() : { status: 'missing' as const }
+      let account = accountEventsBlocked ? null : result?.account ?? cachedActive ?? null
+      if (!result?.account && remembered.status === 'expired') account = null
+      if (!accountEventsBlocked && !interaction && rememberDevice && !result?.account && remembered.status !== 'expired') {
+        const expected = account ?? (remembered.status === 'active' ? remembered.account : null)
+        if (account && remembered.status === 'active' && !sameAccount(account, remembered.account)) throw new AuthServiceError('changed')
+        if (expected) {
+          if (!account) {
+            initialized = true
+            if (!await tryRememberedRecovery(instance, expected, false)) throw new AuthServiceError('interaction')
+            assertGeneration(version, instance)
+            return
+          }
+          try {
+            const restored = await instance.acquireTokenSilent({
+              account, scopes: [options.apiScope], cacheLookupPolicy: CacheLookupPolicy.AccessTokenAndRefreshToken,
+            })
+            assertGeneration(version, instance)
+            if (accountEventsBlocked || !sameAccount(restored.account, expected) ||
+              (instance.getActiveAccount() && !sameAccount(instance.getActiveAccount(), expected))) throw new AuthServiceError('changed')
+            if (!restored.accessToken) throw new AuthServiceError('connection')
+            if (remembered.status === 'active') {
+              const current = options.storage.readRememberedSession()
+              if (current.status !== 'active' || !sameAccount(current.account, expected)) throw new AuthServiceError('changed')
+            }
+            account = restored.account
+          } catch (error) {
+            assertGeneration(version, instance)
+            if (!(error instanceof InteractionRequiredAuthError) || remembered.status !== 'active') throw error
+            initialized = true
+            if (!await tryRememberedRecovery(instance, expected, Boolean(account))) throw error
+            assertGeneration(version, instance)
+            return
+          }
+        }
+      }
       setActiveAccount(instance, account)
+      if (account && rememberDevice && !interaction) rememberVerifiedAccount(account)
+      if (result?.account) options.storage.clearSilentRecovery()
       initialized = true
       failure = null
-      publish({ account, phase: 'ready', message: null })
+      publish({ account, phase: interaction ? 'loading' : 'ready', message: null })
     }).catch((error: unknown) => {
       const safe = safeError(error, 'initialization')
       if (version === generation && !disposed) {
@@ -283,10 +372,15 @@ export function createAuthController(options: AuthControllerOptions) {
         const result = await instance.acquireTokenSilent({
           account, scopes: [options.apiScope],
           ...(recovering && tokenRefreshRequired ? { forceRefresh: true } : {}),
+          ...(snapshot.rememberDevice ? {
+            cacheLookupPolicy: recovering && tokenRefreshRequired ? CacheLookupPolicy.RefreshToken : CacheLookupPolicy.AccessTokenAndRefreshToken,
+          } : {}),
         })
         assertAccount(version, instance, account)
         if (!sameAccount(result.account, account)) throw new AuthServiceError('changed')
         if (!result.accessToken) throw new AuthServiceError('connection')
+        rememberVerifiedAccount(result.account)
+        options.storage.clearSilentRecovery()
         tokenRefreshRequired = false
         failure = null
         publish({ account: result.account, phase: 'ready', message: null })
@@ -294,8 +388,15 @@ export function createAuthController(options: AuthControllerOptions) {
       } finally {
         managedSilentRequests--
       }
-    }).catch((error: unknown) => {
-      const safe = safeError(error, 'connection')
+    }).catch(async (error: unknown) => {
+      let safe = safeError(error, 'connection')
+      if (!recovering && safe.code === 'interaction' && operationClient && !disposed &&
+        version === generation && sameAccount(snapshot.account, account)) {
+        let redirecting = false
+        try { redirecting = await tryRememberedRecovery(operationClient, account, true) }
+        catch (reason) { safe = safeError(reason, 'redirect') }
+        if (redirecting) throw new AuthServiceError('busy')
+      }
       if (!disposed && version === generation && sameAccount(snapshot.account, account) && safe.code !== 'busy') fail(safe)
       throw safe
     }).finally(() => {
@@ -345,6 +446,7 @@ export function createAuthController(options: AuthControllerOptions) {
         const remember = rememberDevice ?? snapshot.rememberDevice
         options.storage.assertAvailable(remember)
         options.storage.saveRememberDevice(remember)
+        options.storage.clearSilentRecovery()
         publish({ rememberDevice: remember })
         const outstanding = [...tokens.values()]
         generation++
@@ -382,6 +484,7 @@ export function createAuthController(options: AuthControllerOptions) {
         await initializeAuth()
         const instance = client!
         options.storage.assertAvailable(snapshot.rememberDevice)
+        options.storage.clearSilentRecovery()
         if (failure?.code === 'storage') failure = null
         assertAccount(version, instance, account)
         publish({ phase: 'loading', message: null })

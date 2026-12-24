@@ -14,6 +14,7 @@ import {
   inventoryConfirmSchema,
   inventoryDeleteSchema,
   inventoryExtendSchema,
+  inventoryHistoryQuerySchema,
   inventoryLedgerQuerySchema,
   inventoryMonthQuerySchema,
   inventoryMonthSchema,
@@ -164,9 +165,9 @@ export function createInventoryHandlers(dependencies: InventoryEndpointDependenc
     inventoryHistory(request: HttpRequest, context: InvocationContext) {
       return authenticated(request, context, async (identity, config) => {
         const token = requireInventoryToken(request.headers.get("X-Inventory-Grant"));
-        const { ledgerId, month } = queryInput(request, inventoryMonthQuerySchema);
+        const { ledgerId, month, groupBy } = queryInput(request, inventoryHistoryQuerySchema);
         return success(await dependencies.transaction(config, (client) =>
-          getInventoryHistory(client, { identity, ledgerId, token }, month, dependencies.privacyRuntime.now)
+          getInventoryHistory(client, { identity, ledgerId, token }, month, groupBy, dependencies.privacyRuntime.now)
         ));
       });
     },

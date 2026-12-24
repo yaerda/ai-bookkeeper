@@ -15,6 +15,14 @@ export interface MonthlyTrendPoint {
   balance: number
 }
 
+export interface TransactionDateGroup {
+  dateKey: string
+  timestamp: number
+  expense: number
+  hasExpense: boolean
+  transactions: Transaction[]
+}
+
 export function filterTransactionsByMonth(transactions: Transaction[], month: string): Transaction[] {
   const [year, monthNumber] = month.split('-').map(Number)
   if (!year || !monthNumber) return []
@@ -28,41 +36,58 @@ export function calculateMonthSummary(transactions: Transaction[]) {
   let income = 0
   let expense = 0
   const categories = new Map<string, number>()
+  const incomeCategories = new Map<string, number>()
   for (const item of transactions) {
     if (item.deletedAt != null) continue
-    if (item.type === 'INCOME') income += item.amount
+    const name = item.categoryName || '未分类'
+    if (item.type === 'INCOME') {
+      income += item.amount
+      incomeCategories.set(name, (incomeCategories.get(name) ?? 0) + item.amount)
+    }
     else {
       expense += item.amount
-      const name = item.categoryName || '未分类'
       categories.set(name, (categories.get(name) ?? 0) + item.amount)
     }
   }
-  const categoryList: CategorySummary[] = [...categories.entries()]
-    .map(([name, amount]) => ({ name, amount, percentage: expense ? amount / expense * 100 : 0 }))
+  const categoryList = (values: Map<string, number>, total: number): CategorySummary[] => [...values.entries()]
+    .map(([name, amount]) => ({ name, amount, percentage: total ? amount / total * 100 : 0 }))
     .sort((a, b) => b.amount - a.amount)
-  return { income, expense, balance: income - expense, count: transactions.length, categories: categoryList }
+  return {
+    income, expense, balance: income - expense, count: transactions.length,
+    categories: categoryList(categories, expense), incomeCategories: categoryList(incomeCategories, income),
+  }
+}
+
+export function calculateMonthlyTotals(transactions: Transaction[]) {
+  const income: Record<string, number> = {}
+  const expense: Record<string, number> = {}
+  for (const item of transactions) {
+    if (item.deletedAt != null) continue
+    const date = new Date(item.date)
+    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
+    const totals = item.type === 'INCOME' ? income : expense
+    totals[key] = (totals[key] ?? 0) + item.amount
+  }
+  return { income, expense }
 }
 
 export function calculateMonthlyExpenses(transactions: Transaction[]): Record<string, number> {
-  const expenses: Record<string, number> = {}
-  for (const item of transactions) {
-    if (item.deletedAt != null || item.type !== 'EXPENSE') continue
-    const date = new Date(item.date)
-    const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`
-    expenses[key] = (expenses[key] ?? 0) + item.amount
-  }
-  return expenses
+  return calculateMonthlyTotals(transactions).expense
 }
 
 export function calculateMonthlyTrend(
   transactions: Transaction[],
-  endMonth: string,
+  selectedMonth: string,
   count = 12,
+  latestMonth = selectedMonth,
 ): MonthlyTrendPoint[] {
+  const endMonth = selectedMonth > latestMonth ? selectedMonth : latestMonth
   const [year, monthNumber] = endMonth.split('-').map(Number)
-  if (!year || !monthNumber || count < 1) return []
-  const points = Array.from({ length: count }, (_, index) => {
-    const date = new Date(year, monthNumber - count + index, 1)
+  const [selectedYear, selectedMonthNumber] = selectedMonth.split('-').map(Number)
+  if (!year || !monthNumber || !selectedYear || !selectedMonthNumber || count < 1) return []
+  const monthCount = Math.max(count, (year - selectedYear) * 12 + monthNumber - selectedMonthNumber + 1)
+  const points = Array.from({ length: monthCount }, (_, index) => {
+    const date = new Date(year, monthNumber - monthCount + index, 1)
     return {
       month: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`,
       label: `${date.getMonth() + 1}月`,
@@ -85,6 +110,10 @@ export function calculateMonthlyTrend(
   return points
 }
 
+export function calculateTrendScrollLeft(pointX: number, viewportWidth: number, contentWidth: number) {
+  return Math.max(0, Math.min(contentWidth - viewportWidth, pointX - viewportWidth / 2))
+}
+
 export function formatCompactAmount(amount: number): string {
   if (amount <= 0) return ''
   const compact = (value: number) => Number(value.toPrecision(2)).toString()
@@ -95,14 +124,29 @@ export function formatCompactAmount(amount: number): string {
 
 export function groupTransactionsByDate(transactions: Transaction[]) {
   const sorted = [...transactions].sort(compareTransactionChronology)
-  const groups = new Map<string, { dateKey: string; timestamp: number; expense: number; transactions: Transaction[] }>()
+  const groups = new Map<string, TransactionDateGroup>()
   for (const item of sorted) {
     const date = new Date(item.date)
     const key = `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`
-    const group = groups.get(key) ?? { dateKey: key, timestamp: item.date, expense: 0, transactions: [] }
+    const group = groups.get(key) ?? { dateKey: key, timestamp: item.date, expense: 0, hasExpense: false, transactions: [] }
     group.transactions.push(item)
-    if (item.type === 'EXPENSE') group.expense += item.amount
+    if (item.type === 'EXPENSE') {
+      group.expense += item.amount
+      group.hasExpense = true
+    }
     groups.set(key, group)
   }
   return [...groups.values()]
+}
+
+export function transactionGroupWindow(groups: readonly TransactionDateGroup[], limit: number): TransactionDateGroup[] {
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('账单显示数量无效')
+  const result: TransactionDateGroup[] = []
+  let remaining = limit
+  for (const group of groups) {
+    if (!remaining) break
+    result.push({ ...group, transactions: group.transactions.slice(0, remaining) })
+    remaining -= result[result.length - 1].transactions.length
+  }
+  return result
 }

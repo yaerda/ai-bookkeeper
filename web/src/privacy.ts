@@ -40,7 +40,7 @@ export function privacyErrorMessage(reason: unknown) {
   if (reason && typeof reason === 'object' && 'status' in reason) {
     switch (reason.status) {
       case 400: return '隐私设置无效，请检查口令和开关后重试'
-      case 401: return '登录需要更新，请选择“继续登录”恢复，无需先退出'
+      case 401: return '登录需要更新，请重新登录，无需先退出账号'
       case 403: return '口令不正确'
       case 409: return '账号隐私设置已在其他设备上更改，请重新验证'
       case 412: return '请先配置口令并开启“展示收入或月度盘点时验证口令”'

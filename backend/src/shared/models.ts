@@ -3,15 +3,17 @@ import {
   canonicalProjectIds,
   nullableProjectIdsSchema
 } from "./projectModels.js";
+import { retainedForeignAmount, transactionForeignAmountSchema, validateTransactionCurrency } from "./transactionCurrency.js";
 
 const nullableText = z.string().max(4000).nullable();
 const epochMillis = z.number().int().nonnegative();
 const optionalRecordedByEmail = z.string().max(320).nullable().optional();
 
-export const transactionSchema = z.object({
+const transactionFieldsSchema = z.object({
   syncId: z.string().uuid(),
   serverVersion: z.number().int().nonnegative(),
   amount: z.number().finite().nonnegative(),
+  foreignAmount: transactionForeignAmountSchema.nullable().optional(),
   type: z.enum(["INCOME", "EXPENSE"]),
   categoryId: z.number().int().nullable(),
   categoryName: nullableText,
@@ -40,6 +42,8 @@ export const transactionSchema = z.object({
   recordedByEmail: optionalRecordedByEmail
 }).strict();
 
+export const transactionSchema = transactionFieldsSchema.superRefine(validateTransactionCurrency);
+
 const transactionWriteSchema = z.preprocess((value) => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
   const {
@@ -49,11 +53,11 @@ const transactionWriteSchema = z.preprocess((value) => {
     ...input
   } = value as Record<string, unknown>;
   return input;
-}, transactionSchema.omit({
+}, transactionFieldsSchema.omit({
   recordedByUserId: true,
   recordedByDisplayName: true,
   recordedByEmail: true
-}));
+}).superRefine(validateTransactionCurrency));
 
 export const pushRequestSchema = z.object({
   transactions: z.array(transactionWriteSchema).min(1).max(200)
@@ -121,7 +125,12 @@ export function clientPayload(
     recordedByEmail: _recordedByEmail,
     ...payload
   } = transaction;
-  return payload;
+  return normalizedCurrencyPayload(payload);
+}
+
+function normalizedCurrencyPayload(payload: ClientPayload): ClientPayload {
+  const { foreignAmount, ...rest } = payload;
+  return foreignAmount == null ? rest : { ...rest, foreignAmount };
 }
 
 function comparableStoredPayload(payload: StoredPayload): ClientPayload {
@@ -131,23 +140,23 @@ function comparableStoredPayload(payload: StoredPayload): ClientPayload {
     recordedByEmail: _recordedByEmail,
     ...clientManaged
   } = payload;
-  return {
+  return normalizedCurrencyPayload({
     ...clientManaged,
     projectIds: canonicalProjectIds(projectIds ?? [])
-  };
+  });
 }
 
 function comparableIncomingPayload(
   existing: StoredTransaction,
   incoming: ClientTransaction
 ): ClientPayload {
-  const payload = clientPayload(incoming);
-  return {
+  const payload = clientPayload({ ...incoming, foreignAmount: retainedForeignAmount(incoming, existing.payload) });
+  return normalizedCurrencyPayload({
     ...payload,
     projectIds: payload.projectIds == null
       ? canonicalProjectIds(existing.payload.projectIds ?? [])
       : canonicalProjectIds(payload.projectIds)
-  };
+  });
 }
 
 export function decideSync(

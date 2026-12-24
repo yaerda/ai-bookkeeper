@@ -26,8 +26,8 @@ export const stockQuote: StockQuote = {
 export function entry(overrides: Partial<InventoryEntry> = {}): InventoryEntry {
   return {
     id: entryId, month: '2026-09', sourceMonth: '2026-09', carried: false, revision: 1,
-    updatedAt: '2026-09-06T00:00:00Z', personId: people[0].id, name: '微信零钱',
-    channelType: 'WECHAT', channelName: '微信钱包', assetClass: 'DEPOSIT', currency: 'CNY',
+    updatedAt: '2026-09-06T00:00:00Z', personId: people[0].id, name: '微信零钱', note: null,
+    channelType: 'WECHAT', channelName: '微信钱包', assetClass: 'DEPOSIT', lendingDirection: null, currency: 'CNY',
     balance: '100.00', insurance: null, position: null, ...overrides,
   }
 }

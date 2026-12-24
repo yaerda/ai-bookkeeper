@@ -13,13 +13,14 @@ import {
   materializeReviewRows,
   partitionStatementRows,
   reconcileReviewRows,
+  remainingStatementRows,
   selectStatementRows,
   selectedImportRows,
   sortRows,
   statementBulkSelection,
 } from './model'
 import { chinaDateValue } from './chinaTime'
-import type { ParsedStatementFile, StatementReviewRow } from './types'
+import type { ParsedStatementFile, StatementReviewRow, StatementRowDraft } from './types'
 
 const expenseCategory: LedgerCategory = { id: 1, name: '餐饮', type: 'EXPENSE', icon: '🍚', color: '#123456', sortOrder: 1, isSystem: false }
 const incomeCategory: LedgerCategory = { id: 2, name: '工资', type: 'INCOME', icon: '💰', color: '#654321', sortOrder: 2, isSystem: false }
@@ -93,6 +94,29 @@ function existing(overrides: Partial<Transaction> = {}): Transaction {
 }
 
 describe('statement review modeling', () => {
+  it('hides only acknowledged saves while retaining conflicts, unknown payloads and pending rows', () => {
+    const file = parsed(['saved', 'conflict', 'unknown', 'pending'].map((id) =>
+      sourceRow({ rowId: id, syncId: id, externalId: id })))
+    const rows = createReviewRows(file, [expenseCategory], [])
+    const frozen = freezeSubmissionRows(rows, ['saved', 'conflict', 'unknown'], [expenseCategory], 1000)
+    const drafts: Record<string, StatementRowDraft> = Object.fromEntries(
+      ['saved', 'conflict', 'unknown'].map((id) => [id, { submitted: frozen.submittedById[id], state: 'UNKNOWN' }]),
+    )
+    const outcome = applyBatchOutcome(drafts, rows, {
+      accepted: [{ syncId: 'saved', serverVersion: 2 }],
+      conflicts: [{ syncId: 'conflict', serverVersion: 3 }],
+    })
+    for (const history of [[], [existing({ syncId: 'saved', serverVersion: 2 })]]) {
+      const materialized = materializeReviewRows(file, [expenseCategory], history, outcome)
+      expect(materialized).toHaveLength(4)
+      const remaining = remainingStatementRows(materialized)
+      expect(remaining.map((row) => row.id)).toEqual(['conflict', 'unknown', 'pending'])
+      expect(remaining.map((row) => row.state)).toEqual(['CONFLICT', 'UNKNOWN', 'PENDING'])
+      expect(remaining[1].submitted).toBe(frozen.submittedById.unknown)
+      expect(materialized[0].submitted).toBe(frozen.submittedById.saved)
+    }
+  })
+
   it('distinguishes exact imported rows from date-merchant-amount candidates and keeps all candidates visible', () => {
     const first = sourceRow()
     const second = sourceRow({ rowId: 'row-2', syncId: 'duplicate', externalId: 'WX-002' })

@@ -12,6 +12,7 @@ import {
   toServerTransaction
 } from "./models.js";
 import { canonicalProjectIds } from "./projectModels.js";
+import { retainedForeignAmount } from "./transactionCurrency.js";
 import type { AuthenticatedUser } from "./auth.js";
 import { normalizeEmail } from "./auth.js";
 import { resolveLedgerAccess } from "./ledgerAccess.js";
@@ -85,6 +86,8 @@ async function normalizeIncomingTransaction(
   existing: StoredTransaction | undefined,
   options: SyncWriteOptions
 ): Promise<ClientTransaction> {
+  const foreignAmount = retainedForeignAmount(item, existing?.payload);
+  if (foreignAmount !== item.foreignAmount) item = { ...item, foreignAmount };
   if (item.projectIds == null) {
     return item;
   }

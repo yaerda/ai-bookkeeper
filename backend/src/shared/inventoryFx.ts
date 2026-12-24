@@ -1,5 +1,6 @@
 import { InventoryError } from "./inventoryErrors.js";
 import { inventoryMonthSchema, type InventoryFxRates } from "./inventoryModels.js";
+import { projectDateSchema } from "./projectModels.js";
 
 export interface InventoryFxDependencies {
   fetch: typeof globalThis.fetch;
@@ -85,7 +86,7 @@ async function readRateResponse(
   };
 }
 
-export function createInventoryFxService(dependencies: InventoryFxDependencies) {
+export function createDatedFxService(dependencies: InventoryFxDependencies) {
   const cache = new Map<string, { value: InventoryFxRates; expiresAt: number }>();
   const pending = new Map<string, Promise<InventoryFxRates>>();
   const timeoutMs = dependencies.timeoutMs ?? 5_000;
@@ -123,10 +124,12 @@ export function createInventoryFxService(dependencies: InventoryFxDependencies) 
     }
   }
 
-  return async (month: string): Promise<InventoryFxRates> => {
-    const requestedDate = inventoryFxRequestedDate(month, dependencies.now());
+  return async (date: string): Promise<InventoryFxRates> => {
+    const selectedDate = projectDateSchema.unwrap().parse(date);
+    const today = new Date(dependencies.now()).toISOString().slice(0, 10);
+    const requestedDate = selectedDate < today ? selectedDate : today;
     const cached = cache.get(requestedDate);
-    if (cached && cached.expiresAt > dependencies.now()) return copy(cached.value);
+    if (cached && cached.expiresAt > dependencies.now()) return { ...copy(cached.value), requestedDate: selectedDate };
     cache.delete(requestedDate);
     let operation = pending.get(requestedDate);
     if (!operation) {
@@ -134,8 +137,14 @@ export function createInventoryFxService(dependencies: InventoryFxDependencies) 
       operation = load(requestedDate).finally(() => pending.delete(requestedDate));
       pending.set(requestedDate, operation);
     }
-    return copy(await operation);
+    return { ...copy(await operation), requestedDate: selectedDate };
   };
 }
 
-export const getInventoryFxRates = createInventoryFxService({ fetch: globalThis.fetch, now: Date.now });
+export function createInventoryFxService(dependencies: InventoryFxDependencies) {
+  const getRates = createDatedFxService(dependencies);
+  return (month: string) => getRates(inventoryFxRequestedDate(month, dependencies.now()));
+}
+
+export const getDatedFxRates = createDatedFxService({ fetch: globalThis.fetch, now: Date.now });
+export const getInventoryFxRates = (month: string) => getDatedFxRates(inventoryFxRequestedDate(month, Date.now()));

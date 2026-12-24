@@ -347,6 +347,10 @@ export function selectedImportRows(rows: readonly StatementReviewRow[]) {
   return rows.filter((row) => row.selected && (row.state === 'PENDING' || row.state === 'UNKNOWN'))
 }
 
+export function remainingStatementRows(rows: readonly StatementReviewRow[]) {
+  return rows.filter((row) => row.state !== 'SAVED')
+}
+
 export function partitionStatementRows(rows: readonly StatementReviewRow[]) {
   const main: StatementReviewRow[] = []
   const excluded: StatementReviewRow[] = []

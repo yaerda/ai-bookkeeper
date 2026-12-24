@@ -194,7 +194,7 @@ export function ProjectManagerDialog({ api, ledgers, initialLedgerId, onClose, o
 }) {
   const [selected, setSelected] = useState(initialLedgerId)
   const current = ledgers.find((ledger) => ledger.id === selected) ?? ledgers[0]
-  const projects = useProjects(api, current?.id ?? null)
+  const projects = useProjects(api, current?.id ?? null, current?.role)
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<ProjectBinding | null>(null)
   const [scopeId, setScopeId] = useState<string | null>(null)

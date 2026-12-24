@@ -1,5 +1,5 @@
 import type { CategorySummary } from './calculations'
-import type { LedgerCategory, Transaction } from './types'
+import type { LedgerCategory, Transaction, TransactionType } from './types'
 
 const palette = [
   '#52683e', '#e59362', '#8aa398', '#d4b65e', '#a484ae', '#df7771',
@@ -16,22 +16,23 @@ export interface ExpenseDonutSegment extends CategorySummary {
 
 export const donutGeometry = { width: 400, centerX: 200, outerRadius: 74, innerRadius: 49 }
 
-export function expenseDonutSegments(
+export function categoryDonutSegments(
   categories: readonly CategorySummary[],
   catalog: readonly Pick<LedgerCategory, 'name' | 'type' | 'color'>[],
   transactions: readonly Pick<Transaction, 'type' | 'categoryName' | 'categoryColor' | 'deletedAt'>[],
+  type: TransactionType = 'EXPENSE',
 ): ExpenseDonutSegment[] {
   const colors = new Map<string, string>()
   for (const transaction of transactions) {
     const color = validColor(transaction.categoryColor)
     const name = transaction.categoryName || '未分类'
-    if (transaction.type === 'EXPENSE' && transaction.deletedAt == null && color && !colors.has(name)) {
+    if (transaction.type === type && transaction.deletedAt == null && color && !colors.has(name)) {
       colors.set(name, color)
     }
   }
   for (const category of catalog) {
     const color = validColor(category.color)
-    if (category.type === 'EXPENSE' && color) colors.set(category.name, color)
+    if (category.type === type && color) colors.set(category.name, color)
   }
   const visible = categories.filter((category) => Number.isFinite(category.amount) && category.amount > 0)
   const total = visible.reduce((sum, category) => sum + category.amount, 0)
@@ -48,6 +49,8 @@ export function expenseDonutSegments(
     }
   })
 }
+
+export { categoryDonutSegments as expenseDonutSegments }
 
 export function donutPoint(fraction: number, radius: number, centerY: number) {
   const angle = fraction * Math.PI * 2 - Math.PI / 2
