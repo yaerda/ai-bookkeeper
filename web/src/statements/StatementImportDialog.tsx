@@ -566,7 +566,7 @@ export function StatementImportDialog({
     <section className="modal transaction-modal statement-import-dialog" role="dialog" aria-modal="true" aria-labelledby="statement-import-title" onMouseDown={(event) => event.stopPropagation()}>
       <header className="modal-header" inert={overlayOpen} aria-hidden={overlayOpen || undefined}><div><p className="eyebrow">{ledgerName}</p><h2 id="statement-import-title">导入账单</h2></div><button className="icon-button" aria-label="关闭账单导入" disabled={operationBusy} onClick={requestClose}>×</button></header>
       <div className="transaction-modal-content" inert={overlayOpen} aria-hidden={overlayOpen || undefined}>
-        <p className="statement-note statement-intro">本地解析支付宝 CSV／微信 XLSX，不上传原文件 · 中国时区（UTC+8）。支付宝请导出全部交易（含不计收支）。{AI_CATEGORY_MATCHING_ENABLED && 'AI 仅接收分类名和收支类型，不发送金额、商户或备注。'}</p>
+        <p className="statement-note statement-intro">本地解析支付宝 CSV／微信 XLSX，不上传原文件 · 中国时区（UTC+8）。支付宝请导出全部交易（含不计收支）。{AI_CATEGORY_MATCHING_ENABLED && 'AI 仅接收去重后的分类/商户线索和收支类型，不发送金额、日期或订单号。'}</p>
         <div className="statement-toolbar">
           <div className="statement-actions">
             <label className="secondary statement-picker">选择账单<input key={fileSelection} type="file" accept=".csv,.xlsx" disabled={operationBusy} onChange={(event: ChangeEvent<HTMLInputElement>) => void parseChosenFile(event.target.files?.[0])} /></label>
@@ -636,37 +636,36 @@ export function StatementImportDialog({
           <div className="statement-bulk-controls" role="group" aria-label="批量设置">
             <button id="statement-category-toggle" className="secondary" aria-expanded={bulkPanel === 'categories'} aria-controls="statement-category-settings" aria-busy={aiMatching.busy}
               onClick={() => setBulkPanel((current) => current === 'categories' ? null : 'categories')}>
-              <span>分类批量修改</span>{parsed?.provider === 'ALIPAY' && <small className="statement-bulk-count">{aiMatching.busy ? 'AI 匹配中' : `${actionableMatches.filter((match) => match.categoryId !== null).length}/${actionableMatches.length} 类已匹配`}</small>}<span aria-hidden="true">{bulkPanel === 'categories' ? '▴' : '▾'}</span>
+              <span>分类批量修改</span>{parsed && <small className="statement-bulk-count">{aiMatching.busy ? 'AI 匹配中' : `${actionableMatches.filter((match) => match.categoryId !== null).length}/${actionableMatches.length} 项已匹配`}</small>}<span aria-hidden="true">{bulkPanel === 'categories' ? '▴' : '▾'}</span>
             </button>
             <button ref={projectSettingsButton} id="statement-project-toggle" className="secondary" aria-expanded={bulkPanel === 'projects'} aria-controls="statement-project-settings"
               onClick={() => setBulkPanel((current) => current === 'projects' ? null : 'projects')}>
               <span>项目标签设置</span><small className="statement-bulk-count">{bulkProjectSelection?.length ? `已选 ${bulkProjectSelection.length} 个` : '不参与项目'}</small><span aria-hidden="true">{bulkPanel === 'projects' ? '▴' : '▾'}</span>
             </button>
           </div>
-          {AI_CATEGORY_MATCHING_ENABLED && parsed?.provider === 'ALIPAY' && (aiCandidates.length > 0 || aiMatching.busy || Boolean(aiMatching.message)) && bulkPanel !== 'categories' && <div className="statement-ai-shortcut">
+          {AI_CATEGORY_MATCHING_ENABLED && parsed && (aiCandidates.length > 0 || aiMatching.busy || Boolean(aiMatching.message)) && bulkPanel !== 'categories' && <div className="statement-ai-shortcut">
             <div className="statement-actions">
               <button className="secondary" disabled={operationBusy || aiMatching.busy || existingLoading || Boolean(existingState.error) || !categories.length || !aiCandidates.length}
                 onClick={() => { setConfirmation(null); void aiMatching.run(aiCandidates) }}>
-                {aiMatching.busy ? 'AI 预归类中…' : `AI 预归类未匹配项（${aiCandidates.length} 类）`}
+                {aiMatching.busy ? 'AI 预归类中…' : `AI 预归类未匹配项（${aiCandidates.length} 项）`}
               </button>
               {aiMatching.busy && <button className="small-button" onClick={aiMatching.cancel}>取消</button>}
               {aiMatching.message && <span className={aiMatching.error ? 'field-error' : 'statement-note'} role={aiMatching.error ? 'alert' : 'status'}>{aiMatching.message}</span>}
             </div>
           </div>}
           {bulkPanel === 'categories' && <div id="statement-category-settings" className="statement-bulk-panel" role="region" aria-labelledby="statement-category-toggle">
-            {parsed?.provider === 'ALIPAY' ? <>
-              {AI_CATEGORY_MATCHING_ENABLED && <div className="statement-category-ai">
-                <p className="statement-note">当前账本共 {categories.length} 个分类（含自定义分类）。AI 只在对应的收入／支出分类中选择；与图片记账共用现有授权和额度，每次点击发起一次，不自动重试。</p>
-                <div className="statement-actions">
-                  <button className="secondary" disabled={operationBusy || aiMatching.busy || existingLoading || Boolean(existingState.error) || !categories.length || !aiCandidates.length}
-                    onClick={() => { setConfirmation(null); void aiMatching.run(aiCandidates) }}>AI 按已有分类匹配</button>
-                  {aiMatching.busy && <button className="small-button" onClick={aiMatching.cancel}>取消 AI 等待</button>}
-                </div>
-                {aiMatching.message && <p className={aiMatching.error ? 'field-error' : 'statement-note'} role={aiMatching.error ? 'alert' : 'status'}>{aiMatching.message}</p>}
-              </div>}
-              <StatementCategoryMapping matches={actionableMatches} ignoredRows={ignoredCategoryRows} categories={categories} disabled={operationBusy} onChange={updateCategoryMatch} />
-            </> : <div className="statement-bulk-assign">
-              <label>将当前来源分类筛选结果批量改为<select value={bulkCategoryId} onChange={(event) => setBulkCategoryId(event.target.value)}>
+            {AI_CATEGORY_MATCHING_ENABLED && <div className="statement-category-ai">
+              <p className="statement-note">当前账本共 {categories.length} 个分类（含自定义分类）。{parsed?.provider === 'WECHAT' ? '微信账单按去重后的商户与商品说明匹配；' : ''}AI 只在对应的收入／支出分类中选择；与图片记账共用现有授权和额度，每次点击发起一次，不自动重试。</p>
+              <div className="statement-actions">
+                <button className="secondary" disabled={operationBusy || aiMatching.busy || existingLoading || Boolean(existingState.error) || !categories.length || !aiCandidates.length}
+                  onClick={() => { setConfirmation(null); void aiMatching.run(aiCandidates) }}>AI 按已有分类匹配</button>
+                {aiMatching.busy && <button className="small-button" onClick={aiMatching.cancel}>取消 AI 等待</button>}
+              </div>
+              {aiMatching.message && <p className={aiMatching.error ? 'field-error' : 'statement-note'} role={aiMatching.error ? 'alert' : 'status'}>{aiMatching.message}</p>}
+            </div>}
+            <StatementCategoryMapping matches={actionableMatches} ignoredRows={ignoredCategoryRows} categories={categories} disabled={operationBusy} onChange={updateCategoryMatch} />
+            {parsed?.provider !== 'ALIPAY' && <div className="statement-bulk-assign">
+              <label>或将当前来源分类筛选结果批量改为<select value={bulkCategoryId} onChange={(event) => setBulkCategoryId(event.target.value)}>
                 <option value="">请选择账本分类</option>{categories.map((category) => <option key={category.id} value={category.id}>{category.type === 'INCOME' ? '收入' : '支出'} · {category.name}</option>)}
               </select></label>
               <button className="secondary" disabled={operationBusy || !bulkCategoryId || filters.sourceCategory === 'ALL'} onClick={applyBulkCategory}>应用到当前筛选</button>

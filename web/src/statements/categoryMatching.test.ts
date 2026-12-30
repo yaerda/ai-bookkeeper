@@ -215,4 +215,20 @@ describe('distinct statement category matching', () => {
     expect(rows.map((row) => row.excludedByDefault)).toEqual([false, true, true])
     expect(rows[0].categoryId).toBe(1)
   })
+
+  it('deduplicates WeChat bills by sanitized merchant and description clues while preserving WeChat red-packet matching', () => {
+    const wechatRows: StatementSourceRow[] = [
+      { ...source(1, '商户消费', 'EXPENSE'), provider: 'WECHAT', merchantName: '瑞幸咖啡', description: '生椰拿铁 订单202612019938123' },
+      { ...source(2, '商户消费', 'EXPENSE'), provider: 'WECHAT', merchantName: '瑞幸咖啡', description: '生椰拿铁 订单202612028844221' },
+      { ...source(3, '微信红包', 'INCOME'), provider: 'WECHAT', merchantName: '朋友', description: '/' },
+    ]
+    const parsed = statement(wechatRows, 'WECHAT')
+    const fullCatalog = [...catalog, category(66, '红包', 'INCOME')]
+    const matches = matchStatementCategories(parsed, fullCatalog)
+    const coffee = matches.find((item) => item.sourceCategory.includes('瑞幸咖啡'))
+    expect(coffee).toMatchObject({ sourceCategory: '瑞幸咖啡 · 生椰拿铁 订单', rowCount: 2, reason: 'unmatched' })
+    expect(matches.find((item) => item.sourceCategory === '微信红包')).toMatchObject({ categoryId: 66, reason: 'alias' })
+    const rows = materializeReviewRows(parsed, fullCatalog, [], {}, matches)
+    expect(aiCategoryCandidates(matches, rows, {}).map((item) => item.sourceCategory)).toContain('瑞幸咖啡 · 生椰拿铁 订单')
+  })
 })

@@ -58,8 +58,43 @@ function catalogKey(type: TransactionType, name: string) {
 
 const rulesByCategory = new Map(alipayRules.flatMap((rule) => rule.names.map((name) => [catalogKey(rule.type, name), rule] as const)))
 
-export function statementCategoryKey(source: Pick<StatementSourceRow, 'provider' | 'sourceCategory' | 'incomeRule'>, type: TransactionType | null) {
-  const parts = [source.provider, type, normalizedName(source.sourceCategory)]
+const wechatNoisePattern = /^(?:\/|-|无|无商品说明|商户消费|扫二维码付款|二维码收款)$/u
+const wechatGenericCategoryPattern = /^(?:|\/|-|未提供|其他|其它|商户消费|扫二维码付款|二维码收款|转账|群收款|赞赏码|面对面收付款|亲属卡交易|零钱提现|零钱充值|信用卡还款|微信红包（.*）|微信红包\(.*\))$/u
+
+function cleanWechatSnippet(value: string | null | undefined, maxLen: number): string {
+  if (!value) return ''
+  const cleaned = value
+    .normalize('NFKC')
+    .replace(/\p{Cc}/gu, ' ')
+    .replace(/\d{6,}/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+  if (!cleaned || wechatNoisePattern.test(cleaned)) return ''
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen).trim() : cleaned
+}
+
+export function statementMatchLabel(
+  source: Pick<StatementSourceRow, 'provider' | 'sourceCategory'> & { merchantName?: string | null; description?: string | null },
+): string {
+  if (source.provider !== 'WECHAT') return source.sourceCategory
+  const normalizedSource = normalizedName(source.sourceCategory)
+  if (!wechatGenericCategoryPattern.test(normalizedSource)) return source.sourceCategory
+  const merchant = cleanWechatSnippet(source.merchantName, 45)
+  const desc = cleanWechatSnippet(source.description, 45)
+  if (merchant && desc && normalizedName(merchant) !== normalizedName(desc) && !normalizedName(desc).includes(normalizedName(merchant))) {
+    return `${merchant} · ${desc}`.slice(0, 90).trim()
+  }
+  if (merchant) return merchant
+  if (desc) return desc
+  return source.sourceCategory
+}
+
+export function statementCategoryKey(
+  source: Pick<StatementSourceRow, 'provider' | 'sourceCategory' | 'incomeRule'> & { merchantName?: string | null; description?: string | null },
+  type: TransactionType | null,
+) {
+  const label = statementMatchLabel(source)
+  const parts = [source.provider, type, normalizedName(label)]
   if (source.incomeRule) parts.push(source.incomeRule)
   return JSON.stringify(parts)
 }
@@ -88,7 +123,8 @@ export function matchStatementCategories(
   }
   return [...distinct].map(([key, { source, count }]): StatementCategoryMatch => {
     const type = source.transactionType
-    const base = { key, sourceCategory: source.sourceCategory, type, rowCount: count, categoryId: null, incomeRule: source.incomeRule }
+    const label = statementMatchLabel(source)
+    const base = { key, sourceCategory: label, type, rowCount: count, categoryId: null, incomeRule: source.incomeRule }
     if (!type) return { ...base, reason: 'untyped' }
     if (overrides.has(key)) {
       const id = overrides.get(key)
@@ -107,8 +143,8 @@ export function matchStatementCategories(
         ? { ...base, categoryId: candidates[0].id, reason: source.incomeRule === 'YUEBAO_YIELD' ? 'yuebao-yield' : 'alias' }
         : { ...base, reason: candidates.length ? 'ambiguous' : 'unmatched' }
     }
-    if (!normalizedName(source.sourceCategory) || source.sourceCategory === '未提供') return { ...base, reason: 'unmatched' }
-    const exact = catalog.get(catalogKey(type, source.sourceCategory)) ?? []
+    if (!normalizedName(label) || label === '未提供') return { ...base, reason: 'unmatched' }
+    const exact = catalog.get(catalogKey(type, label)) ?? []
     if (exact.length) return exact.length === 1
       ? { ...base, categoryId: exact[0].id, reason: 'exact' }
       : { ...base, reason: 'ambiguous' }

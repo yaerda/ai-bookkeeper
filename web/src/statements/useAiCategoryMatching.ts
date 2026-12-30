@@ -74,23 +74,32 @@ export function useAiCategoryMatching({ api, ledgerId, parsed, categories, snaps
     pending.current = { context: scope, controller }
     setStatus({ context: scope, phase: 'matching', message: '正在按本账本的完整分类目录匹配…' })
     try {
-      const input = prepareAiCategoryRequest(matches)
-      const response = await api.matchAiCategories(ledgerId, crypto.randomUUID(), input.sourceCategories, controller.signal)
-      controller.signal.throwIfAborted()
-      if (!alive.current || pending.current?.controller !== controller || !sameAiCategoryContext(scope, current.current)) return
-      const responseContext = { ...scope, catalogSignature: categoryCatalogSignature(response.catalog) }
       const suggestions = new Map<string, Pick<AiCategoryMatch, 'categoryId' | 'confidence'>>()
-      for (const match of response.matches) {
-        const key = input.keys.get(match.sourceId)
-        if (!key) throw new Error('AI 分类结果与当前来源分类不一致')
-        suggestions.set(key, { categoryId: match.categoryId, confidence: match.confidence })
+      let latestCatalog: LedgerCategory[] | null = null
+      let totalSources = 0
+      let matchedCount = 0
+      for (let offset = 0; offset < matches.length; offset += 100) {
+        const chunk = matches.slice(offset, offset + 100)
+        const input = prepareAiCategoryRequest(chunk)
+        const response = await api.matchAiCategories(ledgerId, crypto.randomUUID(), input.sourceCategories, controller.signal)
+        controller.signal.throwIfAborted()
+        if (!alive.current || pending.current?.controller !== controller || !sameAiCategoryContext(scope, current.current)) return
+        latestCatalog = response.catalog
+        totalSources += response.matches.length
+        for (const match of response.matches) {
+          const key = input.keys.get(match.sourceId)
+          if (!key) throw new Error('AI 分类结果与当前来源分类不一致')
+          suggestions.set(key, { categoryId: match.categoryId, confidence: match.confidence })
+          if (match.categoryId !== null) matchedCount++
+        }
       }
-      onCatalog(response.catalog)
+      const resolvedCatalog = latestCatalog ?? [...categories]
+      const responseContext = { ...scope, catalogSignature: categoryCatalogSignature(resolvedCatalog) }
+      onCatalog(resolvedCatalog)
       setResult({ context: responseContext, matches: suggestions })
-      const matched = response.matches.filter((match) => match.categoryId !== null).length
       setStatus({
         context: responseContext, phase: 'complete',
-        message: `AI 已匹配 ${matched}/${response.matches.length} 个来源分类；不确定的保留人工选择。`,
+        message: `AI 已匹配 ${matchedCount}/${totalSources} 个来源项；不确定的保留人工选择。`,
       })
     } catch (reason) {
       if (alive.current && pending.current?.controller === controller && !controller.signal.aborted &&
