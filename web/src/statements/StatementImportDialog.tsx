@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
-import type { BookkeeperApi } from '../api'
+import type { BookkeeperApi, LedgerParticipant } from '../api'
 import { ApiError } from '../api'
 import { DialogBackdrop } from '../DialogBackdrop'
 import { formatInventoryMoney } from '../inventory/money'
@@ -154,6 +154,8 @@ export function StatementImportDialog({
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [operation, setOperation] = useState<'parsing' | 'saving' | 'refreshing' | ''>('')
+  const [participantsState, setParticipantsState] = useState<{ ledgerId: string; list: LedgerParticipant[] }>({ ledgerId: '', list: [] })
+  const [recordedByUserId, setRecordedByUserId] = useState('')
   const [fileSelection, setFileSelection] = useState(0)
   const [bulkProjectSelection, setBulkProjectSelection] = useState<ProjectSelection>([])
   const [bulkCategoryId, setBulkCategoryId] = useState('')
@@ -190,6 +192,20 @@ export function StatementImportDialog({
       abortCurrentController(saveController)
     }
   }, [])
+
+  useEffect(() => {
+    if (typeof api.getLedgerParticipants !== 'function') return
+    const controller = new AbortController()
+    api.getLedgerParticipants(ledgerId, controller.signal).then((list) => {
+      if (alive.current && !controller.signal.aborted) setParticipantsState({ ledgerId, list })
+    }).catch(() => {
+      if (alive.current && !controller.signal.aborted) setParticipantsState({ ledgerId, list: [] })
+    })
+    return () => controller.abort()
+  }, [api, ledgerId])
+
+  const participants = participantsState.ledgerId === ledgerId ? participantsState.list : []
+  const effectiveRecordedByUserId = participants.some((member) => member.userId === recordedByUserId) ? recordedByUserId : ''
 
   const requestedExistingKey = `${ledgerId}:${existingRetry}`
   const existingLoading = existingState.key !== requestedExistingKey
@@ -448,7 +464,9 @@ export function StatementImportDialog({
         const chunk = queue.slice(index, index + 200)
         const chunkIds = rows.filter((row) => chunk.some((item) => item.syncId === row.syncId)).map((row) => row.id)
         try {
-          const outcome = await api.pushBatch(chunk, ledgerId, controller.signal)
+          const outcome = effectiveRecordedByUserId
+            ? await api.pushBatch(chunk, ledgerId, controller.signal, effectiveRecordedByUserId)
+            : await api.pushBatch(chunk, ledgerId, controller.signal)
           if (controller.signal.aborted) throw new DOMException('请求已取消', 'AbortError')
           accepted += outcome.accepted.length
           conflicts += outcome.conflicts.length
@@ -558,6 +576,22 @@ export function StatementImportDialog({
               setDiscardRequested(true)
             }}>清空本次账单</button>
             <button className="secondary" disabled={operationBusy || existingLoading} onClick={retryExisting}>{existingState.error ? '重试读取现有账本' : '刷新已有记录'}</button>
+            {participants.length > 1 && <label className="statement-owner-picker">
+              <span>账单归属</span>
+              <select
+                aria-label="账单归属成员"
+                value={effectiveRecordedByUserId}
+                disabled={operationBusy}
+                onChange={(event) => setRecordedByUserId(event.target.value)}
+              >
+                <option value="">当前登录人（默认）</option>
+                {participants.map((member) => (
+                  <option key={member.userId} value={member.userId}>
+                    {member.displayName ? `${member.displayName} (${member.email})` : member.email}
+                  </option>
+                ))}
+              </select>
+            </label>}
           </div>
           <span className="statement-muted statement-current-file" title={parsed?.fileName}>{existingLoading ? '读取已有记录与分类…' : operation === 'parsing' ? '本地解析中…' : operation === 'saving' ? '分批保存中…' : operation === 'refreshing' ? '刷新账本中…' : parsed ? `${parsed.provider === 'ALIPAY' ? '支付宝' : '微信'} · ${parsed.fileName}` : '支持 CSV / XLSX'}</span>
         </div>

@@ -14,6 +14,7 @@ import {
   DefaultLedgerDeletionError,
   deleteOrLeaveLedger,
   inviteMember,
+  listLedgerParticipants,
   listLedgers,
   listMembers,
   removeMember,
@@ -106,6 +107,18 @@ export async function familyLedgers(
     }
     return transaction(getConfig(), (client) => listLedgers(client, identity));
   });
+  return { ...response, headers: { "Cache-Control": "no-store" } };
+}
+
+export async function familyParticipants(
+  request: HttpRequest,
+  context: InvocationContext
+): Promise<HttpResponseInit> {
+  const response = await authenticated(request, context, (identity) =>
+    transaction(getConfig(), (client) =>
+      listLedgerParticipants(client, identity, requestedLedgerId(request))
+    )
+  );
   return { ...response, headers: { "Cache-Control": "no-store" } };
 }
 
@@ -241,6 +254,12 @@ app.http("familyMembers", {
   authLevel: "anonymous",
   route: "family/members",
   handler: familyMembers
+});
+app.http("familyParticipants", {
+  methods: ["GET"],
+  authLevel: "anonymous",
+  route: "family/participants",
+  handler: familyParticipants
 });
 app.http("familyLedgerDelete", {
   methods: ["DELETE"],

@@ -142,6 +142,22 @@
 .statement-inbox-error { margin: 0; font-size: 12px; }
 .statement-ai-shortcut { padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--cream); }
 
+.statement-owner-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink-muted, #5c6370);
+}
+.statement-owner-picker select {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d8dce3);
+  background: var(--surface, #fff);
+  color: var(--ink, #1f2328);
+  font-size: 13px;
+}
+
 @media (max-width: 900px) {
   .statement-comparison-layout { grid-template-columns: minmax(0, 1fr); }
 }
@@ -149,6 +165,8 @@
 @media (max-width: 640px) {
   .statement-import-dialog .transaction-modal-content { gap: 10px; }
   .statement-toolbar > .statement-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; gap: 8px; }
+  .statement-owner-picker { grid-column: 1 / -1; justify-content: space-between; }
+  .statement-owner-picker select { flex: 1; font-size: 16px; }
   .statement-toolbar .statement-actions > button, .statement-toolbar .statement-picker { min-height: 44px; padding: 8px 6px; font-size: 13px; }
   .statement-current-file { flex-basis: 100%; max-width: 100%; text-align: left; }
   .statement-summary, .statement-toolbar, .statement-actions, .statement-selected-footer { align-items: stretch; }

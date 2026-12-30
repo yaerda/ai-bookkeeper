@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import type { AuthenticatedUser } from "./auth.js";
-import { LedgerAccessDeniedError } from "./ledgerAccess.js";
+import { LedgerAccessDeniedError, resolveLedgerAccess } from "./ledgerAccess.js";
 import { resolveUser } from "./users.js";
 
 export type MemberRole = "VIEWER" | "EDITOR";
@@ -163,6 +163,48 @@ export async function createLedger(
     name: row.name,
     mode: row.mode,
     isDefault: row.is_default
+  };
+}
+
+export async function listLedgerParticipants(
+  client: PoolClient,
+  identity: AuthenticatedUser,
+  requestedLedgerId?: string
+) {
+  const access = await resolveLedgerAccess(client, identity, requestedLedgerId, false);
+  const rows = await client.query<{
+    user_id: string;
+    email: string;
+    display_name: string | null;
+    role: "OWNER" | MemberRole;
+  }>(
+    `select fl.owner_id::text as user_id,
+            owner.normalized_email as email,
+            owner_profile.display_name,
+            'OWNER'::text as role
+       from family_ledger fl
+       join app_user owner on owner.id = fl.owner_id
+       left join account_profile owner_profile on owner_profile.user_id = owner.id
+      where fl.id = $1
+     union all
+     select lm.member_id::text as user_id,
+            member.normalized_email as email,
+            member_profile.display_name,
+            lm.role::text as role
+       from ledger_member lm
+       join app_user member on member.id = lm.member_id
+       left join account_profile member_profile on member_profile.user_id = member.id
+      where lm.ledger_id = $1
+      order by role desc, email asc`,
+    [access.ledgerId]
+  );
+  return {
+    participants: rows.rows.map((row) => ({
+      userId: row.user_id,
+      email: row.email,
+      ...(row.display_name != null ? { displayName: row.display_name } : {}),
+      role: row.role
+    }))
   };
 }
 

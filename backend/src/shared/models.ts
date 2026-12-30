@@ -60,7 +60,8 @@ const transactionWriteSchema = z.preprocess((value) => {
 }).superRefine(validateTransactionCurrency));
 
 export const pushRequestSchema = z.object({
-  transactions: z.array(transactionWriteSchema).min(1).max(200)
+  transactions: z.array(transactionWriteSchema).min(1).max(200),
+  recordedByUserId: z.string().uuid().nullable().optional()
 }).strict();
 
 export type ClientTransaction = z.infer<typeof transactionSchema>;

@@ -70,6 +70,13 @@ function transactionWritePayload(transaction: Transaction) {
   return payload
 }
 
+export interface LedgerParticipant {
+  userId: string
+  email: string
+  displayName?: string
+  role: 'OWNER' | 'EDITOR' | 'VIEWER'
+}
+
 export class BookkeeperApi {
   private readonly baseUrl: string
   private readonly tokenProvider: TokenProvider
@@ -171,16 +178,25 @@ export class BookkeeperApi {
     }, ledgerId)
   }
 
-  async pushBatch(transactions: Transaction[], ledgerId: string, signal?: AbortSignal) {
+  async pushBatch(transactions: Transaction[], ledgerId: string, signal?: AbortSignal, recordedByUserId?: string | null) {
     assertCanPush(this.roleProvider())
     if (!ledgerId || transactions.length < 1 || transactions.length > 200 ||
       new Set(transactions.map((item) => item.syncId)).size !== transactions.length) {
       throw new Error('批量保存需要明确账本和 1 至 200 条不同编号的记录')
     }
+    const payload = {
+      transactions: transactions.map(transactionWritePayload),
+      ...(recordedByUserId ? { recordedByUserId } : {}),
+    }
     const result = await this.request<unknown>('sync/push', {
-      method: 'POST', signal, body: JSON.stringify({ transactions: transactions.map(transactionWritePayload) }),
+      method: 'POST', signal, body: JSON.stringify(payload),
     }, ledgerId, [409])
     return parseBatchPushResult(result, transactions.map((item) => item.syncId))
+  }
+
+  async getLedgerParticipants(ledgerId: string, signal?: AbortSignal): Promise<LedgerParticipant[]> {
+    const result = await this.request<{ participants?: LedgerParticipant[] }>('family/participants', { cache: 'no-store', signal }, ledgerId)
+    return Array.isArray(result?.participants) ? result.participants : []
   }
 
   async getAiAccess(ledgerId: string, signal?: AbortSignal) {

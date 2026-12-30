@@ -9,7 +9,7 @@ import { authenticate, type AuthenticatedUser } from "../shared/auth.js";
 import { getConfig, type Config } from "../shared/config.js";
 import { HttpRequestError, readJsonBody, readQuery } from "../shared/httpRequest.js";
 import { pushRequestSchema } from "../shared/models.js";
-import { pushTransactions } from "../shared/syncService.js";
+import { InvalidRecordedByError, pushTransactions } from "../shared/syncService.js";
 import { TransactionCurrencyClientError } from "../shared/transactionCurrency.js";
 import { LedgerAccessDeniedError } from "../shared/ledgerAccess.js";
 import {
@@ -56,7 +56,8 @@ export function createSyncPushHandler(dependencies: SyncPushDependencies) {
         config,
         identity,
         body.transactions,
-        requestedLedgerId(request)
+        requestedLedgerId(request),
+        body.recordedByUserId
       );
       return {
         status: result.conflicts.length ? 409 : 200,
@@ -75,7 +76,7 @@ export function createSyncPushHandler(dependencies: SyncPushDependencies) {
       if (error instanceof TransactionCurrencyClientError) {
         return { status: 400, jsonBody: { error: "currency_client_update_required", message: error.message } };
       }
-      if (error instanceof ZodError || error instanceof SyntaxError || error instanceof ProjectValidationError) {
+      if (error instanceof ZodError || error instanceof SyntaxError || error instanceof ProjectValidationError || error instanceof InvalidRecordedByError) {
         return { status: 400, jsonBody: { error: "invalid_request" } };
       }
       context.error("Push failed");

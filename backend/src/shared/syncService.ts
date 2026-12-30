@@ -234,12 +234,48 @@ export interface PushResult {
   conflicts: ServerTransaction[];
 }
 
+export class InvalidRecordedByError extends Error {
+  constructor() {
+    super("Requested recordedByUserId is not a participant of this ledger");
+    this.name = "InvalidRecordedByError";
+  }
+}
+
+async function resolveRecordedBy(
+  client: PoolClient,
+  ledgerId: string,
+  defaultUserId: string,
+  defaultEmail: string,
+  requestedRecordedByUserId?: string | null
+): Promise<{ userId: string; email: string }> {
+  if (!requestedRecordedByUserId || requestedRecordedByUserId === defaultUserId) {
+    return { userId: defaultUserId, email: defaultEmail };
+  }
+  const result = await client.query<{ user_id: string; email: string }>(
+    `select u.id::text as user_id, u.normalized_email as email
+       from app_user u
+      where u.id = $2
+        and (
+          exists (select 1 from family_ledger fl where fl.id = $1 and fl.owner_id = $2)
+          or exists (select 1 from ledger_member lm where lm.ledger_id = $1 and lm.member_id = $2)
+        )
+      limit 1`,
+    [ledgerId, requestedRecordedByUserId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    throw new InvalidRecordedByError();
+  }
+  return { userId: row.user_id, email: normalizeEmail(row.email) };
+}
+
 export async function pushTransactionsWithClient(
   client: PoolClient,
   identity: AuthenticatedUser,
   items: ClientTransaction[],
   requestedLedgerId?: string,
-  options: SyncWriteOptions = { projectsEnabled: false, clock: systemProjectClock }
+  options: SyncWriteOptions = { projectsEnabled: false, clock: systemProjectClock },
+  requestedRecordedByUserId?: string | null
 ): Promise<PushResult> {
   const { ledgerId, ownerId, userId } = await resolveLedgerAccess(
     client,
@@ -247,10 +283,13 @@ export async function pushTransactionsWithClient(
     requestedLedgerId,
     true
   );
-  const recordedBy = {
+  const recordedBy = await resolveRecordedBy(
+    client,
+    ledgerId,
     userId,
-    email: normalizeEmail(identity.email)
-  };
+    normalizeEmail(identity.email),
+    requestedRecordedByUserId
+  );
   const accepted: ServerTransaction[] = [];
   const conflicts: ServerTransaction[] = [];
 
@@ -284,13 +323,14 @@ export async function pushTransactions(
   config: Config,
   identity: AuthenticatedUser,
   items: ClientTransaction[],
-  requestedLedgerId?: string
+  requestedLedgerId?: string,
+  requestedRecordedByUserId?: string | null
 ): Promise<PushResult> {
   return transaction(config, (client) =>
     pushTransactionsWithClient(client, identity, items, requestedLedgerId, {
       projectsEnabled: config.projectsEnabled,
       clock: systemProjectClock
-    })
+    }, requestedRecordedByUserId)
   );
 }
 

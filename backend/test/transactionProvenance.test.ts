@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
 import { LedgerAccessDeniedError } from "../src/shared/ledgerAccess.js";
+import { listLedgerParticipants } from "../src/shared/familyService.js";
 import {
+  InvalidRecordedByError,
   pullTransactionsWithClient,
   pushTransactionsWithClient
 } from "../src/shared/syncService.js";
@@ -285,5 +287,44 @@ describe("transaction recorded-by provenance", () => {
     assert.equal(read.recordedByUserId, null);
     assert.equal(read.recordedByDisplayName, null);
     assert.equal(read.recordedByEmail, null);
+  });
+
+  it("allows an editor to attribute new transactions to another ledger participant and rejects non-members", async () => {
+    const item = transaction("00000000-0000-4000-8000-000000000010");
+    const parsed = pushRequestSchema.parse({
+      transactions: [item],
+      recordedByUserId: ledgerId
+    });
+    assert.equal(parsed.recordedByUserId, ledgerId);
+
+    const saved = await db.transaction((client) =>
+      pushTransactionsWithClient(client, bob, parsed.transactions, ledgerId, undefined, parsed.recordedByUserId)
+    );
+    assert.equal(saved.accepted[0].recordedByUserId, ledgerId);
+    assert.equal(saved.accepted[0].recordedByEmail, alice.email);
+
+    await assert.rejects(
+      db.transaction((client) =>
+        pushTransactionsWithClient(client, bob, [transaction("00000000-0000-4000-8000-000000000011")], ledgerId, undefined, outsiderId)
+      ),
+      InvalidRecordedByError
+    );
+  });
+
+  it("lists all ledger participants (owner + members) for any authorized member", async () => {
+    const result = await db.transaction((client) =>
+      listLedgerParticipants(client, bob, ledgerId)
+    );
+    assert.ok(result.participants.length >= 2);
+    const owner = result.participants.find((item) => item.userId === ledgerId);
+    const editor = result.participants.find((item) => item.userId === "22222222-2222-4222-8222-222222222222");
+    assert.equal(owner?.role, "OWNER");
+    assert.equal(owner?.email, alice.email);
+    assert.equal(editor?.role, "EDITOR");
+
+    await assert.rejects(
+      db.transaction((client) => listLedgerParticipants(client, outsider, ledgerId)),
+      LedgerAccessDeniedError
+    );
   });
 });
