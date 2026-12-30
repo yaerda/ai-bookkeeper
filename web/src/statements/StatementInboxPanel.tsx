@@ -87,6 +87,13 @@ export function StatementInboxPanel({ disabled, onImportFile }: StatementInboxPa
     try {
       const file = await extractBillInboxItem(item.id, password)
       setPasswords((current) => ({ ...current, [item.id]: '' }))
+      if (item.encrypted) {
+        setItems((current) => current.map((entry) => (
+          entry.id === item.id
+            ? { ...entry, filename: file.name, sizeBytes: file.size, encrypted: false, unlocked: true }
+            : entry
+        )))
+      }
       await onImportFile(file)
     } catch (reason) {
       setItemErrors((current) => ({
@@ -145,7 +152,7 @@ export function StatementInboxPanel({ disabled, onImportFile }: StatementInboxPa
                   <strong className="statement-inbox-filename" title={item.filename}>{item.filename}</strong>
                   <span className="statement-muted">
                     {formatReceivedAt(item.receivedAt)} · {formatSize(item.sizeBytes)}
-                    {item.encrypted ? ' · 加密压缩包' : ''}
+                    {item.encrypted ? ' · 加密压缩包' : item.unlocked ? ' · 已解锁' : ''}
                   </span>
                 </div>
                 <div className="statement-inbox-controls">

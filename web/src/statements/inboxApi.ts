@@ -6,6 +6,7 @@ export interface BillInboxItem {
   receivedAt: string
   sizeBytes: number
   encrypted: boolean
+  unlocked?: boolean
   sourceHint: 'alipay' | 'wechat' | 'unknown'
 }
 

@@ -53,6 +53,18 @@ interface MonthlyInventoryProps {
   onLocked: () => void
 }
 
+const updatedDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+
+function formatInventoryUpdatedDate(iso: string) {
+  const parsed = new Date(iso)
+  return Number.isNaN(parsed.getTime()) ? '' : updatedDateFormatter.format(parsed)
+}
+
 export function InventoryUsageNotes({ rateSource }: { rateSource?: string }) {
   return <details className="inventory-help">
     <summary>说明</summary>
@@ -561,7 +573,10 @@ function InventoryWorkspace({
                     <p className="inventory-note">折合{currencyLabels[displayCurrency]}：{money(convertInventoryMinor(inventoryBalanceMinor(entry.balance, entry.lendingDirection), entry.currency, displayCurrency, rates), displayCurrency)}</p>}
                   <p className={entry.carried ? 'inventory-carried-note' : 'inventory-note'}>{entry.carried
                     ? `上月结转 · 最近确认 ${entry.sourceMonth} · 待本月确认`
-                    : '已保存本月盘点'}</p>
+                    : (() => {
+                        const updatedDate = formatInventoryUpdatedDate(entry.updatedAt)
+                        return updatedDate ? `已保存本月盘点 · 更新于 ${updatedDate}` : '已保存本月盘点'
+                      })()}</p>
                   <InventoryEntryNote note={entry.note} />
                   {entry.position && <StockQuoteDetails quote={entry.position.quote} shares={entry.position.shares} />}
                   {cashflows && <div className="inventory-insurance-summary"><strong>分红险计划（非实际到账／非保证收益）</strong><span>截至本月计划保费：{money(cashflows.plannedPremiumTotal, entry.currency)}</span><span>截至本月预计收益：{money(cashflows.projectedBenefitTotal, entry.currency)}</span>{cashflows.premiumDueThisMonth > 0n && <span>本月计划保费：{money(cashflows.premiumDueThisMonth, entry.currency)}</span>}{cashflows.benefitPlannedThisMonth > 0n && <span>本月预计收益：{money(cashflows.benefitPlannedThisMonth, entry.currency)}</span>}</div>}
