@@ -1,1 +1,1 @@
-export const AI_CATEGORY_MATCHING_ENABLED = false
+export const AI_CATEGORY_MATCHING_ENABLED = true

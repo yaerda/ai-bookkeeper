@@ -128,6 +128,19 @@
 .statement-table-heading h3 { font-size: 15px; }
 .statement-table-panel > p { margin-bottom: 10px; }
 .statement-excluded-panel { padding-top: 16px; border-top: 1px solid var(--line); }
+.statement-inbox-panel { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--cream); }
+.statement-inbox-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.statement-inbox-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.statement-inbox-address { padding: 2px 8px; border: 1px solid var(--outline); border-radius: 8px; background: var(--white); font-size: 12px; user-select: all; }
+.statement-inbox-empty { margin: 0; }
+.statement-inbox-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.statement-inbox-item { display: grid; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--white); }
+.statement-inbox-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; }
+.statement-inbox-filename { overflow-wrap: anywhere; }
+.statement-inbox-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.statement-inbox-password { flex: 1 1 160px; max-width: 240px; min-height: 36px; padding: 6px 10px; border: 1px solid var(--outline); border-radius: 8px; background: var(--white); color: var(--ink); font-size: 13px; }
+.statement-inbox-error { margin: 0; font-size: 12px; }
+.statement-ai-shortcut { padding: 8px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--cream); }
 
 @media (max-width: 900px) {
   .statement-comparison-layout { grid-template-columns: minmax(0, 1fr); }

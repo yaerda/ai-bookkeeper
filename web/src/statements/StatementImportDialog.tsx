@@ -32,6 +32,7 @@ import {
 } from './model'
 import { actionableCategoryMatches, aiCategoryCandidates, matchStatementCategories } from './categoryMatching'
 import { StatementCategoryMapping } from './StatementCategoryMapping'
+import { StatementInboxPanel } from './StatementInboxPanel'
 import { StatementMatchDetails } from './StatementMatchDetails'
 import { StatementSelectAll, StatementSortButton } from './StatementTableControls'
 import { useAiCategoryMatching } from './useAiCategoryMatching'
@@ -560,6 +561,7 @@ export function StatementImportDialog({
           </div>
           <span className="statement-muted statement-current-file" title={parsed?.fileName}>{existingLoading ? '读取已有记录与分类…' : operation === 'parsing' ? '本地解析中…' : operation === 'saving' ? '分批保存中…' : operation === 'refreshing' ? '刷新账本中…' : parsed ? `${parsed.provider === 'ALIPAY' ? '支付宝' : '微信'} · ${parsed.fileName}` : '支持 CSV / XLSX'}</span>
         </div>
+        <StatementInboxPanel disabled={operationBusy} onImportFile={parseChosenFile} />
         {error && <p className="field-error" role="alert">{error}</p>}
         {(notice || Boolean(parsed?.warnings.length)) && <div className="statement-feedback">
           {notice && <p className="statement-note" role="status">{notice}</p>}
@@ -607,6 +609,16 @@ export function StatementImportDialog({
               <span>项目标签设置</span><small className="statement-bulk-count">{bulkProjectSelection?.length ? `已选 ${bulkProjectSelection.length} 个` : '不参与项目'}</small><span aria-hidden="true">{bulkPanel === 'projects' ? '▴' : '▾'}</span>
             </button>
           </div>
+          {AI_CATEGORY_MATCHING_ENABLED && parsed?.provider === 'ALIPAY' && (aiCandidates.length > 0 || aiMatching.busy || Boolean(aiMatching.message)) && bulkPanel !== 'categories' && <div className="statement-ai-shortcut">
+            <div className="statement-actions">
+              <button className="secondary" disabled={operationBusy || aiMatching.busy || existingLoading || Boolean(existingState.error) || !categories.length || !aiCandidates.length}
+                onClick={() => { setConfirmation(null); void aiMatching.run(aiCandidates) }}>
+                {aiMatching.busy ? 'AI 预归类中…' : `AI 预归类未匹配项（${aiCandidates.length} 类）`}
+              </button>
+              {aiMatching.busy && <button className="small-button" onClick={aiMatching.cancel}>取消</button>}
+              {aiMatching.message && <span className={aiMatching.error ? 'field-error' : 'statement-note'} role={aiMatching.error ? 'alert' : 'status'}>{aiMatching.message}</span>}
+            </div>
+          </div>}
           {bulkPanel === 'categories' && <div id="statement-category-settings" className="statement-bulk-panel" role="region" aria-labelledby="statement-category-toggle">
             {parsed?.provider === 'ALIPAY' ? <>
               {AI_CATEGORY_MATCHING_ENABLED && <div className="statement-category-ai">
