@@ -1,10 +1,11 @@
-import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { createRemoteJWKSet, decodeProtectedHeader, jwtVerify, type JWTPayload } from "jose";
 import type { Config } from "./config.js";
 
 export interface AuthenticatedUser {
   issuer: string;
   subject: string;
   email: string;
+  resolveByEmail?: boolean;
 }
 
 type Jwks = ReturnType<typeof createRemoteJWKSet>;
@@ -80,7 +81,34 @@ export async function authenticate(
     throw new Error("Bearer token is missing");
   }
 
-  const result = await jwtVerify(match[1], jwksFor(config.authJwksUri), {
+  const token = match[1];
+  const header = decodeProtectedHeader(token);
+  if (header.alg === "HS256" && config.edgeSsoIssuer && config.edgeSsoJwtSecret) {
+    const allowedEmails = config.edgeSsoAllowedEmails ?? [];
+    if (allowedEmails.length === 0) {
+      throw new Error("Edge SSO allowlist is not configured");
+    }
+    const secret = new TextEncoder().encode(config.edgeSsoJwtSecret);
+    const result = await jwtVerify(token, secret, {
+      issuer: config.edgeSsoIssuer,
+      audience: config.authAudience,
+      algorithms: ["HS256"]
+    });
+    const identity = validateClaims(result.payload, {
+      authIssuer: config.edgeSsoIssuer,
+      authAudience: config.authAudience,
+      authScope: config.authScope
+    });
+    if (!allowedEmails.includes(identity.email)) {
+      throw new Error("Edge SSO email is not allowed");
+    }
+    return {
+      ...identity,
+      resolveByEmail: true
+    };
+  }
+
+  const result = await jwtVerify(token, jwksFor(config.authJwksUri), {
     issuer: config.authIssuer,
     audience: config.authAudience,
     algorithms: ["RS256"]

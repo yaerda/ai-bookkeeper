@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { AccountInfo } from '@azure/msal-browser'
-import { apiConfig, configError } from './config'
-import { getAccessToken, getAuthSnapshot, login, logout, reauthenticate, retryAuthentication, subscribeAuth } from './auth'
+import { configError } from './config'
+import { getAccessToken, getApiBaseUrl, getAuthSnapshot, login, logout, reauthenticate, retryAuthentication, subscribeAuth } from './auth'
 import { ApiError, BookkeeperApi } from './api'
 import { invitationOwnerLabel, ledgerOwnerLabel } from './familyLabels'
 import { categoriesForType, categoryIcon, mergeCategories, transactionCategoryFields } from './categories'
@@ -1156,7 +1156,7 @@ export function Dashboard({
   const categoriesLoading = currentCategories?.loading ?? true
   const categoriesError = currentCategories?.error ?? ''
   const transactionModalOpen = visibleEditing !== undefined
-  const api = useMemo(() => new BookkeeperApi(apiConfig.baseUrl, () => getAccessToken(account)), [account])
+  const api = useMemo(() => new BookkeeperApi(getApiBaseUrl(), () => getAccessToken(account)), [account])
   useLayoutEffect(() => { api.setRole(selectedLedger?.role) }, [api, selectedLedger?.role])
   const transactionRates = useCallback<TransactionRateLoader>((date, signal) =>
     api.getTransactionRates(selectedLedger?.id ?? '', date, signal), [api, selectedLedger?.id])
@@ -1792,7 +1792,7 @@ function AccountWorkspace({ account }: { account: AccountInfo }) {
   const active = useRef(true)
   const requestSequence = useRef(0)
   const privacyRequest = useRef<Promise<PrivacySettings> | null>(null)
-  const api = useMemo(() => new BookkeeperApi(apiConfig.baseUrl, () => getAccessToken(account)), [account])
+  const api = useMemo(() => new BookkeeperApi(getApiBaseUrl(), () => getAccessToken(account)), [account])
   const profileState = useAccountProfile(api, account.homeAccountId)
 
   const reportPrivacyError = useCallback((reason: unknown) => {
